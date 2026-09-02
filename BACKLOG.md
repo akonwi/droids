@@ -6,5 +6,6 @@ the architecture.
 Delete items once they are done — this file tracks only outstanding work.
 
 ## Providers
-- [ ] OAuth / credential-store flows (api-key + custom headers only today —
-      fits AI Gateway).
+- [ ] Provider-neutral login and credential-store integration. OpenAI Codex has
+      protocol-only OAuth helpers; applications still own interaction and
+      persistence.

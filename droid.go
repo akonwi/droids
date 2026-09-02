@@ -30,11 +30,12 @@ type Options struct {
 	// MaxSteps bounds the tool loop per run. Default: 16.
 	MaxSteps int
 	// Reasoning selects a default thinking level for turns ("" = provider
-	// default, "none"/"off" = explicitly disabled, or "minimal"…"xhigh").
+	// default, "none"/"off" = explicitly disabled, or "minimal"…"max").
 	Reasoning string
 	// MaxTokens is the per-request output allowance. Zero defaults to 4096,
 	// capped by the selected model's MaxOutputTokens capability. Reasoning modes
-	// that require a larger allowance return a configuration error.
+	// that require a larger allowance return a configuration error. Models with
+	// OutputLimitProviderControlled reject an explicit value.
 	MaxTokens int
 
 	// ToolExecution sets the default execution mode for a batch of tool calls

@@ -229,7 +229,7 @@ func estimateContentBytes(content []Content) int {
 		case FileContent:
 			bytes += len(value.Filename) + len(value.MediaType) + len(value.URL)
 		case ToolCall:
-			bytes += len(value.ID) + len(value.Name) + len(value.Arguments)
+			bytes += len(value.ID) + len(value.Name) + len(value.Arguments) + len(value.Signature)
 		}
 	}
 	return bytes

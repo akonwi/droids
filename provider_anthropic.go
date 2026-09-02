@@ -75,10 +75,7 @@ type anthropicProvider struct {
 }
 
 func (p *anthropicProvider) stream(ctx context.Context, model Model, req Request, _ callOptions) Stream {
-	s := &pipeStream{
-		events: make(chan StreamEvent, 32),
-		done:   make(chan struct{}),
-	}
+	s := newPipeStream()
 	go p.run(ctx, model, req, s)
 	return s
 }

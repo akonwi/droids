@@ -211,6 +211,9 @@ type ToolCall struct {
 	ID        string
 	Name      string
 	Arguments []byte // raw JSON arguments
+	// Signature is opaque provider metadata (for example, a Responses API
+	// function-call item id) needed to replay the call on subsequent turns.
+	Signature string
 }
 
 func (ToolCall) isContent() {}
@@ -231,6 +234,19 @@ type UserMessage struct {
 func (UserMessage) isMessage() {}
 func (UserMessage) Role() Role { return RoleUser }
 
+// ErrorKind classifies a provider failure without exposing provider-specific
+// response text to callers that need stable recovery behavior.
+type ErrorKind string
+
+const (
+	ErrorAuthentication ErrorKind = "authentication"
+	ErrorEntitlement    ErrorKind = "entitlement"
+	ErrorUsageLimit     ErrorKind = "usage_limit"
+	ErrorRateLimit      ErrorKind = "rate_limit"
+	ErrorTransport      ErrorKind = "transport"
+	ErrorProtocol       ErrorKind = "protocol"
+)
+
 // AssistantMessage is a full model response for one turn.
 type AssistantMessage struct {
 	Content       []Content // TextContent | ThinkingContent | ToolCall
@@ -240,6 +256,7 @@ type AssistantMessage struct {
 	ResponseID    string
 	Usage         Usage
 	StopReason    StopReason
+	ErrorKind     ErrorKind
 	ErrorMessage  string
 	Timestamp     int64
 }

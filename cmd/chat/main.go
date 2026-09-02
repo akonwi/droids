@@ -3,11 +3,14 @@
 //
 //	OPENAI_API_KEY=sk-... go run ./cmd/chat
 //	ANTHROPIC_API_KEY=sk-... go run ./cmd/chat
+//	OPENAI_CODEX_ACCESS_TOKEN=... go run ./cmd/chat
 //
 // Optional environment:
 //
-//	DROIDS_BASE_URL  route OpenAI through an AI Gateway / compatible provider
-//	DROIDS_MODEL     model id (defaults per provider)
+//	DROIDS_BASE_URL       route OpenAI through an AI Gateway / compatible provider
+//	DROIDS_MODEL          model id (defaults per provider)
+//	OPENAI_CODEX_ID_TOKEN preserve regulated-account routing metadata
+//	OPENAI_CODEX_FEDRAMP  explicitly enable regulated-account routing
 //
 // Type a message and press enter. Ctrl-C aborts the in-flight turn; Ctrl-D
 // (EOF) or "exit" quits.
@@ -21,11 +24,13 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/akonwi/droids"
 	droidsmcp "github.com/akonwi/droids/mcp"
+	codexoauth "github.com/akonwi/droids/openaicodex"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -62,7 +67,6 @@ func main() {
 		Model:        model,
 		SystemPrompt: "You are a helpful, concise CLI assistant with read-only filesystem access. Use MCP namespace tools progressively: list or search, describe unfamiliar tools, then call them.",
 		Tools:        tools,
-		MaxTokens:    1024,
 	})
 	if err != nil {
 		fatal(err)
@@ -146,11 +150,51 @@ func render(events <-chan droids.Event, turnDone chan<- struct{}) {
 	}
 }
 
-// selectProvider picks a provider from the environment. ANTHROPIC_API_KEY
-// selects Anthropic; otherwise OPENAI_API_KEY selects OpenAI (BaseURL routes
-// through an AI Gateway). DROIDS_MODEL overrides the model id.
+// selectProvider picks a provider from the environment. OpenAI Codex uses a
+// short-lived ChatGPT OAuth access token; OPENAI_CODEX_ACCOUNT_ID is optional
+// because the sample can extract it from the token. DROIDS_MODEL overrides the
+// provider default.
 func selectProvider() (droids.Provider, string, error) {
 	model := os.Getenv("DROIDS_MODEL")
+	if token := os.Getenv("OPENAI_CODEX_ACCESS_TOKEN"); token != "" {
+		accountID := os.Getenv("OPENAI_CODEX_ACCOUNT_ID")
+		metadata, metadataErr := codexoauth.ParseAccountMetadata(token)
+		if accountID == "" {
+			if metadataErr != nil {
+				return nil, "", metadataErr
+			}
+			accountID = metadata.ID
+		}
+		fedRAMP := metadataErr == nil && metadata.FedRAMP
+		if idToken := os.Getenv("OPENAI_CODEX_ID_TOKEN"); idToken != "" {
+			idMetadata, err := codexoauth.ParseAccountMetadata(idToken)
+			if err != nil {
+				return nil, "", err
+			}
+			if idMetadata.ID != accountID {
+				return nil, "", fmt.Errorf("OpenAI Codex access and ID token accounts do not match")
+			}
+			fedRAMP = fedRAMP || idMetadata.FedRAMP
+		}
+		if raw := os.Getenv("OPENAI_CODEX_FEDRAMP"); raw != "" {
+			enabled, err := strconv.ParseBool(raw)
+			if err != nil {
+				return nil, "", fmt.Errorf("parse OPENAI_CODEX_FEDRAMP: %w", err)
+			}
+			fedRAMP = fedRAMP || enabled
+		}
+		if model == "" {
+			model = "gpt-5.6-sol"
+		}
+		return droids.OpenAICodex{
+			Originator: "droids-chat",
+			AccessSource: droids.OpenAICodexAccessSourceFunc(func(context.Context) (droids.OpenAICodexAccess, error) {
+				return droids.OpenAICodexAccess{
+					AccessToken: token, AccountID: accountID, FedRAMP: fedRAMP,
+				}, nil
+			}),
+		}, model, nil
+	}
 	if key := os.Getenv("ANTHROPIC_API_KEY"); key != "" {
 		if model == "" {
 			model = "claude-haiku-4-5"
@@ -166,7 +210,7 @@ func selectProvider() (droids.Provider, string, error) {
 			BaseURL: os.Getenv("DROIDS_BASE_URL"),
 		}, model, nil
 	}
-	return nil, "", fmt.Errorf("set OPENAI_API_KEY or ANTHROPIC_API_KEY")
+	return nil, "", fmt.Errorf("set OPENAI_CODEX_ACCESS_TOKEN, OPENAI_API_KEY, or ANTHROPIC_API_KEY")
 }
 
 func fatal(err error) {

@@ -39,12 +39,13 @@ type Provider interface {
 
 // providerEntry is the internal, resolved form of a Provider.
 type providerEntry struct {
-	id        string
-	catalogID string
-	baseURL   string
-	models    map[string]Model
-	stream    streamFn
-	call      callOptions
+	id              string
+	catalogID       string
+	baseURL         string
+	models          map[string]Model
+	canonicalModels bool
+	stream          streamFn
+	call            callOptions
 }
 
 type registry struct {
@@ -125,11 +126,6 @@ func (r *registry) RefreshModels(ctx context.Context) error {
 }
 
 func (r *registry) refreshModels(ctx context.Context, catalogURL string) error {
-	catalog, err := fetchModelCatalog(ctx, catalogURL)
-	if err != nil {
-		return err
-	}
-
 	type target struct {
 		providerID string
 		catalogID  string
@@ -147,6 +143,14 @@ func (r *registry) refreshModels(ctx context.Context, catalogURL string) error {
 		}
 	}
 	r.mu.RUnlock()
+	if len(targets) == 0 {
+		return nil
+	}
+
+	catalog, err := fetchModelCatalog(ctx, catalogURL)
+	if err != nil {
+		return err
+	}
 
 	// Translation and sorting can be substantial for a remote catalog. Build
 	// overlays without blocking model lookup or streaming.
@@ -191,16 +195,27 @@ func (r *registry) rebuildIndex() {
 }
 
 func (r *registry) Stream(ctx context.Context, model Model, req Request) Stream {
+	requested := model
 	r.mu.RLock()
-	e, ok := r.entries[model.Provider]
+	e, providerExists := r.entries[requested.Provider]
+	canonical, modelExists := e.models[requested.ID]
 	r.mu.RUnlock()
-	if !ok {
-		return erroredStream(model, fmt.Sprintf("unknown provider %q", model.Provider))
+	if !providerExists {
+		return erroredStream(requested, fmt.Sprintf("unknown provider %q", requested.Provider))
 	}
-	if _, err := resolveRequestMaxTokens(model, req.MaxTokens, req.Reasoning); err != nil {
-		return erroredStream(model, err.Error())
+	if !modelExists {
+		return erroredStream(requested, fmt.Sprintf("provider %q does not own model %q", requested.Provider, requested.ID))
 	}
-	return e.stream(ctx, model, req, e.call)
+	// Providers with immutable, non-refreshable catalogs may opt into exact
+	// canonical metadata. Refreshable providers retain the caller's registry
+	// snapshot so existing Droids do not mix old and newly refreshed limits.
+	if e.canonicalModels {
+		requested = canonical
+	}
+	if _, err := resolveRequestMaxTokens(requested, req.MaxTokens, req.Reasoning); err != nil {
+		return erroredStream(requested, err.Error())
+	}
+	return e.stream(ctx, requested, req, e.call)
 }
 
 // erroredStream returns a Stream that immediately fails. Used for

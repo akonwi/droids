@@ -15,10 +15,12 @@ type Request struct {
 
 	// Reasoning selects a thinking level. "" leaves the field unset (provider
 	// default); "none"/"off" explicitly disables reasoning; "minimal", "low",
-	// "medium", "high", "xhigh" request effort. Ignored by non-reasoning models.
+	// "medium", "high", "xhigh", and "max" request effort. Ignored by
+	// non-reasoning models.
 	Reasoning   string
 	Temperature *float64
-	MaxTokens   int
+	// MaxTokens is omitted for models with provider-controlled output limits.
+	MaxTokens int
 }
 
 // ToolSchema is the wire-level tool definition handed to a provider: a name,
@@ -100,8 +102,9 @@ type StreamError struct{ Message AssistantMessage }
 func (StreamError) isStreamEvent() {}
 
 // Stream is what a provider returns: an event channel plus a Result future.
-// Consumers can range over Events for deltas and/or await Result for the final
-// assembled message.
+// Consumers may range over Events for every delta, await Result without reading
+// Events, or range Events to closure and then call Result. Calling Result before
+// Events closes abandons any pending events so the provider cannot deadlock.
 type Stream interface {
 	Events() <-chan StreamEvent
 	// Result blocks until the stream terminates and returns the final message.

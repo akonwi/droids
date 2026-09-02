@@ -89,11 +89,13 @@ providers, _ := droids.NewProviders(
 | Provider | Config | Backing SDK |
 |----------|--------|-------------|
 | OpenAI Responses (and Responses-compatible endpoints) | `droids.OpenAI{}` | `openai-go` |
+| OpenAI Codex through a ChatGPT subscription (experimental) | `droids.OpenAICodex{}` | `openai-go` + `openaicodex` OAuth helpers |
 | Anthropic Messages | `droids.Anthropic{}` | `anthropic-sdk-go` |
 
 Each provider owns an embedded models.dev catalog containing model context and
 input/output limits, reasoning support, modalities, and pricing. Callers do not
-register model metadata. `OpenAIModels`/`OpenAIModel` and
+register model metadata. `OpenAIModels`/`OpenAIModel`,
+`OpenAICodexModels`/`OpenAICodexModel`, and
 `AnthropicModels`/`AnthropicModel` expose fresh copies of the built-in entries.
 
 Refresh the registered catalogs explicitly when current models are needed:
@@ -110,7 +112,48 @@ embedded fallback with `go generate ./...`. A refresh affects subsequent
 model resolutions and newly created Droids; an existing Droid retains the model
 metadata resolved when it was created. Point `OpenAI.BaseURL` at a proxy for the
 OpenAI Responses model family, and `Anthropic.BaseURL` at a proxy for the
-Anthropic Messages model family.
+Anthropic Messages model family. OpenAI Codex uses a separate reviewed static
+catalog because ChatGPT entitlement is not represented by models.dev.
+
+### OpenAI Codex through ChatGPT
+
+`OpenAICodex` targets the experimental ChatGPT Codex Responses backend. It uses
+a short-lived OAuth access token rather than an OpenAI project API key:
+
+```go
+providers, err := droids.NewProviders(droids.OpenAICodex{
+	Originator: "my-app",
+	AccessSource: droids.OpenAICodexAccessSourceFunc(func(ctx context.Context) (droids.OpenAICodexAccess, error) {
+		credential, err := myCredentialStore.CurrentCodexAccess(ctx)
+		if err != nil {
+			return droids.OpenAICodexAccess{}, err
+		}
+		return droids.OpenAICodexAccess{
+			AccessToken: credential.AccessToken,
+			AccountID:   credential.AccountID,
+			ExpiresAt:   credential.ExpiresAt,
+			FedRAMP:     credential.FedRAMP,
+		}, nil
+	}),
+})
+```
+
+The source runs for every model call so applications can refresh credentials
+without rebuilding the registry. Refresh tokens and persistence stay with the
+application. The `github.com/akonwi/droids/openaicodex` package provides PKCE,
+device-code, exchange, account-id extraction, and refresh primitives, but no UI
+or credential storage.
+
+Use namespaced ids such as `openai-codex/gpt-5.6-sol` when ordinary OpenAI is
+also registered. Codex model availability depends on the ChatGPT account. Its
+catalog intentionally reports no dollar cost because subscription usage is not
+public API token billing. ChatGPT currently rejects the public Responses
+`max_output_tokens` field, so Codex models report a provider-controlled output
+limit and reject an explicit `Options.MaxTokens`. The provider has no base-URL
+or arbitrary-header option, does not follow redirects, and currently supports
+SSE only. See
+[ADR 0005](./docs/adrs/0005-openai-codex-provider.md) for the experimental API
+and security boundaries.
 
 ### Cloudflare AI Gateway
 
@@ -342,7 +385,9 @@ d, err := droids.New(droids.Options{
 provider capabilities sourced from the catalog. `Options.MaxTokens` is the
 actual per-request output allowance and is capped by `MaxOutputTokens`. Zero
 defaults to 4096; reasoning modes requiring a larger allowance must set it
-explicitly.
+explicitly. Models whose `OutputLimitMode` is `OutputLimitProviderControlled`
+do not accept an explicit allowance; Droids uses its internal default only for
+context reservation.
 
 The hook runs proactively before the first provider request of a normal run
 when estimated input plus reserved output reaches 80% of the model context
@@ -419,9 +464,16 @@ A CLI chat REPL with read-only filesystem tools lives in
 [`cmd/chat`](./cmd/chat):
 
 ```sh
-OPENAI_API_KEY=sk-...    go run ./cmd/chat
-ANTHROPIC_API_KEY=sk-... go run ./cmd/chat
+OPENAI_API_KEY=sk-...            go run ./cmd/chat
+ANTHROPIC_API_KEY=sk-...         go run ./cmd/chat
+OPENAI_CODEX_ACCESS_TOKEN=eyJ... go run ./cmd/chat
 ```
+
+For the Codex sample, `OPENAI_CODEX_ACCOUNT_ID` is optional when it can be
+extracted from the access token. Regulated accounts should also provide
+`OPENAI_CODEX_ID_TOKEN` or set `OPENAI_CODEX_FEDRAMP=true` so the required
+routing header is retained. The sample intentionally does not persist or
+refresh credentials.
 
 The chat example includes the official MCP everything test server and requires
 Node.js with `npx`. Try: `Search the everything MCP namespace for an echo tool,

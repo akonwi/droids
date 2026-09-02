@@ -3,14 +3,17 @@ package droids
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/packages/param"
+	"github.com/openai/openai-go/v3/packages/ssestream"
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/openai/openai-go/v3/shared"
 )
@@ -82,10 +85,7 @@ type openAIProvider struct {
 }
 
 func (p *openAIProvider) stream(ctx context.Context, model Model, req Request, _ callOptions) Stream {
-	s := &pipeStream{
-		events: make(chan StreamEvent, 32),
-		done:   make(chan struct{}),
-	}
+	s := newPipeStream()
 	go p.run(ctx, model, req, s)
 	return s
 }
@@ -93,24 +93,34 @@ func (p *openAIProvider) stream(ctx context.Context, model Model, req Request, _
 func (p *openAIProvider) run(ctx context.Context, model Model, req Request, s *pipeStream) {
 	defer s.finish()
 
-	partial := AssistantMessage{Provider: model.Provider, Model: model.ID, Timestamp: time.Now().UnixMilli()}
-	s.emit(StreamStart{Partial: partial})
-
-	if err := validateReasoning(model, req.Reasoning); err != nil {
-		final := responseErrorMessage(model, ctx, err.Error())
-		s.final = final
-		s.emit(StreamError{Message: final})
-		return
-	}
-
-	input, err := toOpenAIInput(req.Messages)
+	emitOpenAIStreamStart(s, model)
+	params, err := buildOpenAIResponseParams(model, req)
 	if err != nil {
 		final := responseErrorMessage(model, ctx, err.Error())
+		final.ErrorKind = ErrorProtocol
 		s.final = final
 		s.emit(StreamError{Message: final})
 		return
 	}
 
+	stream := p.client.Responses.NewStreaming(ctx, params)
+	defer stream.Close()
+	consumeOpenAIResponseStream(ctx, model, stream, s, openAIResponsesProfile{name: "OpenAI"})
+}
+
+func emitOpenAIStreamStart(s *pipeStream, model Model) {
+	partial := AssistantMessage{Provider: model.Provider, Model: model.ID, Timestamp: time.Now().UnixMilli()}
+	s.emit(StreamStart{Partial: partial})
+}
+
+func buildOpenAIResponseParams(model Model, req Request) (responses.ResponseNewParams, error) {
+	if err := validateReasoning(model, req.Reasoning); err != nil {
+		return responses.ResponseNewParams{}, err
+	}
+	input, err := toOpenAIInputForModel(req.Messages, model)
+	if err != nil {
+		return responses.ResponseNewParams{}, err
+	}
 	params := responses.ResponseNewParams{
 		Model: shared.ResponsesModel(model.ID),
 		Input: responses.ResponseNewParamsInputUnion{
@@ -141,15 +151,63 @@ func (p *openAIProvider) run(ctx context.Context, model Model, req Request, s *p
 			params.Reasoning.Summary = shared.ReasoningSummaryAuto
 		}
 	}
+	return params, nil
+}
 
-	stream := p.client.Responses.NewStreaming(ctx, params)
-	defer stream.Close()
+type openAIResponseStream interface {
+	Next() bool
+	Current() responses.ResponseStreamEventUnion
+	Err() error
+}
 
+type openAIResponsesProfile struct {
+	name     string
+	classify func(status int, code, message string) ErrorKind
+}
+
+func (p openAIResponsesProfile) errorMessage(model Model, ctx context.Context, status int, code, message string) AssistantMessage {
+	final := responseErrorMessageWithCode(model, ctx, code, message)
+	if ctx.Err() == nil && p.classify != nil {
+		final.ErrorKind = p.classify(status, code, message)
+	}
+	return final
+}
+
+func (p openAIResponsesProfile) classifyResponse(final *AssistantMessage, response responses.Response) {
+	if final.StopReason != StopReasonError && final.StopReason != StopReasonContextWindow {
+		return
+	}
+	if p.classify != nil {
+		final.ErrorKind = p.classify(0, string(response.Error.Code), final.ErrorMessage)
+	}
+}
+
+// consumeOpenAIResponseStream translates the shared Responses SSE protocol.
+// It also retains output_item.done values because the Codex backend can omit
+// output from its terminal response object.
+func consumeOpenAIResponseStream(ctx context.Context, model Model, stream openAIResponseStream, s *pipeStream, profile openAIResponsesProfile) {
 	textStarted := map[int64]bool{}
 	seenTool := map[int64]bool{}
+	completedOutput := map[int64]responses.ResponseOutputItemUnion{}
 
 	for stream.Next() {
 		event := stream.Current()
+		// ChatGPT's Codex dialect also uses response.done. The SDK keeps the
+		// union's common fields even though this event is not in its typed list.
+		if event.Type == "response.done" {
+			if event.Response.ID == "" {
+				final := responseErrorMessage(model, ctx, profile.name+" response.done is missing a response")
+				final.ErrorKind = ErrorProtocol
+				emitOpenAITerminal(s, final, true)
+				return
+			}
+			response := responseWithAccumulatedOutput(event.Response, completedOutput)
+			final := assembleResponse(model, response)
+			profile.classifyResponse(&final, response)
+			forceError := final.StopReason == StopReasonError || final.StopReason == StopReasonAborted || final.StopReason == StopReasonContextWindow
+			emitOpenAITerminal(s, final, forceError)
+			return
+		}
 		switch e := event.AsAny().(type) {
 		case responses.ResponseTextDeltaEvent:
 			emitOpenAITextDelta(s, textStarted, e.OutputIndex, e.Delta)
@@ -169,7 +227,8 @@ func (p *openAIProvider) run(ctx context.Context, model Model, req Request, s *p
 				continue
 			}
 			if call.CallID == "" {
-				final := responseErrorMessage(model, ctx, "OpenAI function call is missing call_id")
+				final := responseErrorMessage(model, ctx, profile.name+" function call is missing call_id")
+				final.ErrorKind = ErrorProtocol
 				s.final = final
 				s.emit(StreamError{Message: final})
 				return
@@ -188,56 +247,133 @@ func (p *openAIProvider) run(ctx context.Context, model Model, req Request, s *p
 				s.emit(StreamToolCallDelta{ContentIndex: int(e.OutputIndex), Delta: e.Delta})
 			}
 
+		case responses.ResponseOutputItemDoneEvent:
+			completedOutput[e.OutputIndex] = e.Item
+
 		case responses.ResponseCompletedEvent:
-			final := assembleResponse(model, e.Response)
-			s.final = final
-			if final.StopReason == StopReasonError || final.StopReason == StopReasonAborted {
-				s.emit(StreamError{Message: final})
-			} else {
-				s.emit(StreamDone{Message: final})
-			}
+			response := responseWithAccumulatedOutput(e.Response, completedOutput)
+			final := assembleResponse(model, response)
+			profile.classifyResponse(&final, response)
+			emitOpenAITerminal(s, final, false)
 			return
 
 		case responses.ResponseIncompleteEvent:
-			final := assembleResponse(model, e.Response)
-			s.final = final
-			if final.StopReason == StopReasonError {
-				s.emit(StreamError{Message: final})
-			} else {
-				s.emit(StreamDone{Message: final})
-			}
+			response := responseWithAccumulatedOutput(e.Response, completedOutput)
+			final := assembleResponse(model, response)
+			profile.classifyResponse(&final, response)
+			emitOpenAITerminal(s, final, final.StopReason == StopReasonError)
 			return
 
 		case responses.ResponseFailedEvent:
-			final := assembleResponse(model, e.Response)
+			response := responseWithAccumulatedOutput(e.Response, completedOutput)
+			final := assembleResponse(model, response)
 			if ctx.Err() != nil {
 				final.StopReason = StopReasonAborted
+				final.ErrorKind = ""
 			}
 			if final.ErrorMessage == "" {
-				final.ErrorMessage = "OpenAI response failed"
+				final.ErrorMessage = profile.name + " response failed"
 			}
-			s.final = final
-			s.emit(StreamError{Message: final})
+			profile.classifyResponse(&final, response)
+			emitOpenAITerminal(s, final, true)
 			return
 
 		case responses.ResponseErrorEvent:
-			final := responseErrorMessageWithCode(model, ctx, e.Code, e.Message)
-			s.final = final
-			s.emit(StreamError{Message: final})
+			final := profile.errorMessage(model, ctx, 0, e.Code, e.Message)
+			emitOpenAITerminal(s, final, true)
 			return
 		}
 	}
 
 	if err := stream.Err(); err != nil {
-		final := responseErrorMessageWithCode(model, ctx, "", err.Error())
-		s.final = final
-		s.emit(StreamError{Message: final})
+		status, code, message, fallbackKind := openAIStreamError(err)
+		final := profile.errorMessage(model, ctx, status, code, message)
+		if fallbackKind != "" && ctx.Err() == nil {
+			final.ErrorKind = fallbackKind
+		}
+		emitOpenAITerminal(s, final, true)
 		return
 	}
 
 	final := responseErrorMessage(model, ctx, "response stream ended without a terminal event")
+	final.ErrorKind = ErrorProtocol
+	emitOpenAITerminal(s, final, true)
+}
+
+func responseWithAccumulatedOutput(response responses.Response, completed map[int64]responses.ResponseOutputItemUnion) responses.Response {
+	if len(completed) == 0 {
+		return response
+	}
+	merged := make(map[int64]responses.ResponseOutputItemUnion, len(response.Output)+len(completed))
+	for index, item := range response.Output {
+		merged[int64(index)] = item
+	}
+	// output_item.done is authoritative for its index and can contain items
+	// omitted or left in progress in the terminal response object.
+	for index, item := range completed {
+		merged[index] = item
+	}
+	indices := make([]int64, 0, len(merged))
+	for index := range merged {
+		indices = append(indices, index)
+	}
+	sort.Slice(indices, func(i, j int) bool { return indices[i] < indices[j] })
+	response.Output = make([]responses.ResponseOutputItemUnion, 0, len(indices))
+	for _, index := range indices {
+		response.Output = append(response.Output, merged[index])
+	}
+	return response
+}
+
+func emitOpenAITerminal(s *pipeStream, final AssistantMessage, forceError bool) {
 	s.final = final
-	s.emit(StreamError{Message: final})
+	if forceError || final.StopReason == StopReasonError || final.StopReason == StopReasonAborted || final.StopReason == StopReasonContextWindow {
+		s.emit(StreamError{Message: final})
+		return
+	}
+	s.emit(StreamDone{Message: final})
+}
+
+func openAIStreamError(err error) (status int, code, message string, fallbackKind ErrorKind) {
+	message = err.Error()
+	var apiErr *openai.Error
+	if errors.As(err, &apiErr) {
+		status = apiErr.StatusCode
+		code = apiErr.Code
+		if apiErr.Message != "" {
+			message = apiErr.Message
+		}
+		return status, code, message, ""
+	}
+	var streamErr *ssestream.StreamError
+	if errors.As(err, &streamErr) {
+		var envelope struct {
+			Error struct {
+				Code    string `json:"code"`
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(streamErr.Event.Data, &envelope) == nil {
+			code = envelope.Error.Code
+			if code == "" {
+				code = envelope.Error.Type
+			}
+			if envelope.Error.Message != "" {
+				message = envelope.Error.Message
+			}
+		}
+		if code != "" {
+			return 0, code, message, ""
+		}
+		return 0, "", message, ErrorProtocol
+	}
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+		return 0, "", message, ErrorProtocol
+	}
+	return 0, "", message, ErrorTransport
 }
 
 func emitOpenAITextDelta(s *pipeStream, started map[int64]bool, outputIndex int64, delta string) {
@@ -278,6 +414,7 @@ func assembleResponse(model Model, response responses.Response) AssistantMessage
 		case responses.ResponseFunctionToolCall:
 			if output.CallID == "" {
 				msg.StopReason = StopReasonError
+				msg.ErrorKind = ErrorProtocol
 				msg.ErrorMessage = "OpenAI function call is missing call_id"
 				continue
 			}
@@ -286,6 +423,7 @@ func assembleResponse(model Model, response responses.Response) AssistantMessage
 				ID:        output.CallID,
 				Name:      output.Name,
 				Arguments: []byte(output.Arguments),
+				Signature: output.ID,
 			})
 		}
 	}
@@ -378,6 +516,14 @@ func responseErrorMessageWithCode(model Model, ctx context.Context, code, messag
 }
 
 func toOpenAIInput(messages []Message) (responses.ResponseInputParam, error) {
+	return toOpenAIInputForModel(messages, Model{})
+}
+
+func toOpenAIInputForProvider(messages []Message, targetProvider string) (responses.ResponseInputParam, error) {
+	return toOpenAIInputForModel(messages, Model{Provider: targetProvider})
+}
+
+func toOpenAIInputForModel(messages []Message, target Model) (responses.ResponseInputParam, error) {
 	var out responses.ResponseInputParam
 	for _, message := range messages {
 		switch msg := message.(type) {
@@ -400,7 +546,7 @@ func toOpenAIInput(messages []Message) (responses.ResponseInputParam, error) {
 				out = append(out, responses.ResponseInputItemParamOfFunctionCallOutput(msg.ToolCallID, ""))
 			}
 		case AssistantMessage:
-			content, err := openAIAssistantInput(msg)
+			content, err := openAIAssistantInput(msg, target)
 			if err != nil {
 				return nil, err
 			}
@@ -482,25 +628,37 @@ func openAIToolOutput(content []Content) (responses.ResponseFunctionCallOutputIt
 	return out, nil
 }
 
-func openAIAssistantInput(msg AssistantMessage) ([]responses.ResponseInputItemUnionParam, error) {
+func openAIAssistantInput(msg AssistantMessage, target Model) ([]responses.ResponseInputItemUnionParam, error) {
 	var out []responses.ResponseInputItemUnionParam
+	sameProviderAndModel := target.Provider == "" ||
+		(msg.Provider == target.Provider && (target.ID == "" || msg.Model == target.ID))
 	for i, block := range msg.Content {
 		switch value := block.(type) {
 		case ThinkingContent:
-			if reasoning, ok := signedReasoningItem(value.Signature); ok {
-				out = append(out, responses.ResponseInputItemUnionParam{OfReasoning: &reasoning})
+			if sameProviderAndModel {
+				if reasoning, ok := signedReasoningItem(value.Signature); ok {
+					out = append(out, responses.ResponseInputItemUnionParam{OfReasoning: &reasoning})
+				}
 			}
 		case TextContent:
-			if message, ok := signedOutputMessage(value.Signature); ok {
-				out = append(out, responses.ResponseInputItemUnionParam{OfOutputMessage: &message})
-			} else if value.Text != "" {
+			if sameProviderAndModel {
+				if message, ok := signedOutputMessage(value.Signature); ok {
+					out = append(out, responses.ResponseInputItemUnionParam{OfOutputMessage: &message})
+					continue
+				}
+			}
+			if value.Text != "" {
 				out = append(out, responses.ResponseInputItemParamOfMessage(value.Text, responses.EasyInputMessageRoleAssistant))
 			}
 		case ToolCall:
 			// Partial calls are retained on incomplete messages for observability,
 			// but replaying one without a matching output corrupts Responses input.
 			if msg.StopReason == StopReasonToolUse {
-				out = append(out, responses.ResponseInputItemParamOfFunctionCall(string(value.Arguments), value.ID, value.Name))
+				call := responses.ResponseInputItemParamOfFunctionCall(string(value.Arguments), value.ID, value.Name)
+				if sameProviderAndModel && validOpenAIItemID(value.Signature) {
+					call.OfFunctionCall.ID = param.NewOpt(value.Signature)
+				}
+				out = append(out, call)
 			}
 		default:
 			return nil, openAIContentError("assistant", i, fmt.Sprintf("%T", block), fmt.Errorf("content type is not supported"))
@@ -621,6 +779,18 @@ func signedOutputMessage(signature string) (responses.ResponseOutputMessageParam
 	return item.ToParam(), true
 }
 
+func validOpenAIItemID(id string) bool {
+	if !strings.HasPrefix(id, "fc_") || len(id) > 64 {
+		return false
+	}
+	for _, r := range id {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' && r != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 func toOpenAITools(tools []ToolSchema) []responses.ToolUnionParam {
 	out := make([]responses.ToolUnionParam, 0, len(tools))
 	for _, tool := range tools {
@@ -653,7 +823,7 @@ func textOfContent(content []Content) string {
 
 func reasoningEffort(level string) shared.ReasoningEffort {
 	switch level {
-	case "minimal", "low", "medium", "high", "xhigh":
+	case "minimal", "low", "medium", "high", "xhigh", "max":
 		return shared.ReasoningEffort(level)
 	case "none", "off":
 		return shared.ReasoningEffortNone
@@ -667,25 +837,4 @@ func stopReasonForError(ctx context.Context) StopReason {
 		return StopReasonAborted
 	}
 	return StopReasonError
-}
-
-// pipeStream is a Stream backed by a producer goroutine.
-type pipeStream struct {
-	events chan StreamEvent
-	done   chan struct{}
-	final  AssistantMessage
-}
-
-func (s *pipeStream) emit(ev StreamEvent) { s.events <- ev }
-
-func (s *pipeStream) finish() {
-	close(s.events)
-	close(s.done)
-}
-
-func (s *pipeStream) Events() <-chan StreamEvent { return s.events }
-
-func (s *pipeStream) Result() AssistantMessage {
-	<-s.done
-	return s.final
 }

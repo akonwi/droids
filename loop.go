@@ -249,12 +249,16 @@ func (d *Droid) runPrompt(qp queuedPrompt) runResult {
 // streamTurn runs one provider stream and returns the final assistant message,
 // emitting deltas and persisting the result.
 func (d *Droid) streamTurn(ctx context.Context) AssistantMessage {
+	requestMaxTokens := d.maxTokens
+	if d.model.OutputLimitMode == OutputLimitProviderControlled {
+		requestMaxTokens = 0
+	}
 	req := Request{
 		SystemPrompt: d.opts.SystemPrompt,
 		Messages:     d.snapshot(),
 		Tools:        d.toolSchemas(),
 		Reasoning:    d.opts.Reasoning,
-		MaxTokens:    d.maxTokens,
+		MaxTokens:    requestMaxTokens,
 	}
 
 	stream := d.providers.Stream(ctx, d.model, req)

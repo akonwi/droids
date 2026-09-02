@@ -8,8 +8,19 @@ import "fmt"
 type ModelAPI string
 
 const (
-	ModelAPIOpenAIResponses   ModelAPI = "openai-responses"
-	ModelAPIAnthropicMessages ModelAPI = "anthropic-messages"
+	ModelAPIOpenAIResponses      ModelAPI = "openai-responses"
+	ModelAPIOpenAICodexResponses ModelAPI = "openai-codex-responses"
+	ModelAPIAnthropicMessages    ModelAPI = "anthropic-messages"
+)
+
+// OutputLimitMode describes whether a provider accepts a per-request output
+// token ceiling. The zero value means Options.MaxTokens is supported.
+type OutputLimitMode string
+
+const (
+	// OutputLimitProviderControlled means the provider controls the actual
+	// output ceiling; Droids uses its default only for context reservation.
+	OutputLimitProviderControlled OutputLimitMode = "provider-controlled"
 )
 
 // Model describes a single model exposed by a provider. The registry resolves
@@ -28,6 +39,7 @@ type Model struct {
 	ContextWindow   int      // combined input and output capacity
 	MaxInputTokens  int      // optional stricter input-only capability
 	MaxOutputTokens int      // provider capability, not the per-request allowance
+	OutputLimitMode OutputLimitMode
 
 	Cost Cost
 }
@@ -40,6 +52,9 @@ func resolveRequestMaxTokens(model Model, requested int, reasoning string) (int,
 	}
 	if requested < 0 {
 		return 0, fmt.Errorf("droids: Options.MaxTokens must not be negative")
+	}
+	if requested > 0 && model.OutputLimitMode == OutputLimitProviderControlled {
+		return 0, fmt.Errorf("droids: model %q does not support a per-request MaxTokens limit", model.ID)
 	}
 	minimum := 1
 	if model.API == ModelAPIAnthropicMessages && model.Reasoning {
@@ -73,7 +88,7 @@ func validateReasoning(model Model, level string) error {
 		return nil
 	}
 	if level == "none" || level == "off" {
-		if model.API != ModelAPIOpenAIResponses || !model.Reasoning || containsString(model.ReasoningLevels, "none") {
+		if (model.API != ModelAPIOpenAIResponses && model.API != ModelAPIOpenAICodexResponses) || !model.Reasoning || containsString(model.ReasoningLevels, "none") {
 			return nil
 		}
 		return fmt.Errorf("droids: model %q does not support disabling reasoning", model.ID)
@@ -138,7 +153,7 @@ func reasoningTokenBudget(level string) int64 {
 		return 4096
 	case "medium":
 		return 8192
-	case "high", "xhigh":
+	case "high", "xhigh", "max":
 		return 16384
 	default:
 		return 0

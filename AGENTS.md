@@ -31,6 +31,8 @@ and grows outward.
 | `stream.go` | Provider streaming contract: `Request`, `StreamEvent`, `Stream`. |
 | `provider.go` | `Providers` registry + `NewProviders` (routes by model); `Provider` config interface. |
 | `provider_openai.go` | OpenAI Responses provider, backed by `openai-go`. |
+| `provider_openai_codex.go` | Experimental ChatGPT OAuth Codex Responses provider. |
+| `openaicodex/` | OAuth protocol primitives; applications own UI and credential persistence. |
 | `provider_anthropic.go` | Anthropic Messages provider, backed by `anthropic-sdk-go`. |
 | `provider_cloudflare.go` | Cloudflare AI Gateway decorator over OpenAI/Anthropic configs. |
 | `tool.go` | Generic `Tool[Args]` + `NewTool` erasing to `AnyTool`. |
@@ -95,6 +97,7 @@ The live smoke test is opt-in and hits a real endpoint:
 
 ```sh
 OPENAI_API_KEY=sk-... go test -tags live -run TestLive -v ./...
+OPENAI_CODEX_ACCESS_TOKEN=eyJ... go test -tags live -run TestLiveOpenAICodex -v ./...
 ```
 
 ## Conventions

@@ -11,8 +11,9 @@ import (
 func TestBuiltInProviderCatalogs(t *testing.T) {
 	openAI := OpenAIModels()
 	anthropic := AnthropicModels()
-	if len(openAI) == 0 || len(anthropic) == 0 {
-		t.Fatalf("catalog sizes: openai=%d anthropic=%d", len(openAI), len(anthropic))
+	codex := OpenAICodexModels()
+	if len(openAI) == 0 || len(anthropic) == 0 || len(codex) == 0 {
+		t.Fatalf("catalog sizes: openai=%d anthropic=%d codex=%d", len(openAI), len(anthropic), len(codex))
 	}
 
 	model, ok := OpenAIModel("gpt-4o-mini")
@@ -38,6 +39,19 @@ func TestBuiltInProviderCatalogs(t *testing.T) {
 	if model.Cost.Input == 0 || model.Cost.Output == 0 {
 		t.Fatalf("model cost = %#v", model.Cost)
 	}
+	for _, candidate := range codex {
+		if candidate.Provider != "openai-codex" || candidate.API != ModelAPIOpenAICodexResponses || candidate.BaseURL != defaultOpenAICodexBaseURL || candidate.OutputLimitMode != OutputLimitProviderControlled {
+			t.Fatalf("invalid Codex catalog model %#v", candidate)
+		}
+		if candidate.Cost != (Cost{}) {
+			t.Fatalf("Codex subscription model has API pricing %#v", candidate.Cost)
+		}
+	}
+	codex[0].ReasoningLevels[0] = "mutated"
+	codexAgain, _ := OpenAICodexModel(codex[0].ID)
+	if codexAgain.ReasoningLevels[0] == "mutated" {
+		t.Fatal("Codex catalog returned shared nested storage")
+	}
 
 	// Catalog accessors return copies, including nested slices.
 	model.Input[0] = "mutated"
@@ -58,6 +72,56 @@ func TestProviderRegistersBuiltInCatalog(t *testing.T) {
 	}
 	if model.BaseURL != defaultOpenAIBaseURL || model.ContextWindow == 0 {
 		t.Fatalf("model = %#v", model)
+	}
+}
+
+func TestProvidersStreamUsesCanonicalProviderModel(t *testing.T) {
+	providers, err := NewProviders(OpenAICodex{AccessSource: staticCodexAccess()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	model, ok := providers.Model("openai-codex/gpt-5.6-sol")
+	if !ok {
+		t.Fatal("gpt-5.6-sol missing")
+	}
+	forged := model
+	forged.MaxOutputTokens = 1_000_000
+	stream := providers.Stream(context.Background(), forged, Request{MaxTokens: model.MaxOutputTokens + 1})
+	for range stream.Events() {
+	}
+	if got := stream.Result(); got.StopReason != StopReasonError || !strings.Contains(got.ErrorMessage, "does not support") {
+		t.Fatalf("forged model bypassed canonical capabilities: %#v", got)
+	}
+
+	forged.ID = "not-owned"
+	stream = providers.Stream(context.Background(), forged, Request{})
+	for range stream.Events() {
+	}
+	if got := stream.Result(); !strings.Contains(got.ErrorMessage, "does not own") {
+		t.Fatalf("unowned model result = %#v", got)
+	}
+}
+
+func TestOpenAICodexStaticCatalogSkipsDynamicRefresh(t *testing.T) {
+	providers, err := NewProviders(OpenAICodex{AccessSource: staticCodexAccess()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := providers.(*registry).refreshModels(context.Background(), "://invalid"); err != nil {
+		t.Fatalf("static Codex catalog attempted a dynamic refresh: %v", err)
+	}
+}
+
+func TestOpenAICodexModelsRequireNamespaceWhenAmbiguous(t *testing.T) {
+	providers, err := NewProviders(OpenAI{}, OpenAICodex{AccessSource: staticCodexAccess()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := providers.Model("gpt-5.4"); ok {
+		t.Fatal("ambiguous OpenAI/Codex model resolved without a namespace")
+	}
+	if model, ok := providers.Model("openai-codex/gpt-5.4"); !ok || model.API != ModelAPIOpenAICodexResponses {
+		t.Fatalf("namespaced Codex model = %#v, %v", model, ok)
 	}
 }
 

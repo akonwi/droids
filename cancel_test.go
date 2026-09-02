@@ -138,7 +138,7 @@ func (p abortOnCancelProvider) build() (providerEntry, error) {
 		id:     "faux",
 		models: map[string]Model{m.ID: m},
 		stream: func(ctx context.Context, model Model, _ Request, _ callOptions) Stream {
-			s := &pipeStream{events: make(chan StreamEvent, 2), done: make(chan struct{})}
+			s := newPipeStream()
 			go func() {
 				close(p.started)
 				<-ctx.Done()

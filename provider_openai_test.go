@@ -193,7 +193,7 @@ func TestOpenAIResponsesStreamsToolCall(t *testing.T) {
 		t.Fatalf("stop reason = %q", message.StopReason)
 	}
 	calls := message.ToolCalls()
-	if len(calls) != 1 || calls[0].ID != "call_1" || calls[0].Name != "weather" || string(calls[0].Arguments) != `{"city":"Paris"}` {
+	if len(calls) != 1 || calls[0].ID != "call_1" || calls[0].Name != "weather" || string(calls[0].Arguments) != `{"city":"Paris"}` || calls[0].Signature != "fc_1" {
 		t.Fatalf("tool calls = %#v", calls)
 	}
 	<-requests
