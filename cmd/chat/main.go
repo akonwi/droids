@@ -8,7 +8,8 @@
 // Optional environment:
 //
 //	DROIDS_BASE_URL       route OpenAI through an AI Gateway / compatible provider
-//	DROIDS_MODEL          model id (defaults per provider)
+//	DROIDS_MODEL          model selector, such as openai/gpt-4.1-mini (defaults per provider)
+//	OPENAI_CODEX_REFRESH_TOKEN  let the provider refresh an expired access token
 //	OPENAI_CODEX_ID_TOKEN preserve regulated-account routing metadata
 //	OPENAI_CODEX_FEDRAMP  explicitly enable regulated-account routing
 //
@@ -35,11 +36,16 @@ import (
 )
 
 func main() {
-	provider, model, err := selectProvider()
+	ctx := context.Background()
+	provider, selector, err := selectProvider()
 	if err != nil {
 		fatal(err)
 	}
 	providers, err := droids.NewProviders(provider)
+	if err != nil {
+		fatal(err)
+	}
+	model, err := providers.Resolve(selector)
 	if err != nil {
 		fatal(err)
 	}
@@ -62,8 +68,7 @@ func main() {
 	defer mcpManager.Close()
 	tools := append(fsTools(), mcpManager.Tools()...)
 
-	d, err := droids.New(droids.Options{
-		Providers:    providers,
+	d, err := droids.Spawn(ctx, "chat", droids.Config{
 		Model:        model,
 		SystemPrompt: "You are a helpful, concise CLI assistant with read-only filesystem access. Use MCP namespace tools progressively: list or search, describe unfamiliar tools, then call them.",
 		Tools:        tools,
@@ -78,16 +83,20 @@ func main() {
 	signal.Notify(sig, os.Interrupt)
 	go func() {
 		for range sig {
-			d.Abort()
+			_ = d.Abort(ctx)
 		}
 	}()
 
-	// Render events in the background. `turnDone` signals when the agent is
-	// idle again so the REPL can print the next prompt.
-	turnDone := make(chan struct{}, 1)
-	go render(d.Events(), turnDone)
+	// Render live events in the background; the REPL waits on each turn's
+	// execution handle before prompting again.
+	subscription, err := d.Subscribe(ctx, droids.SubscribeOptions{IncludeTransient: true})
+	if err != nil {
+		fatal(err)
+	}
+	defer subscription.Close()
+	go render(subscription.Events())
 
-	fmt.Printf("droids chat — model %q, MCP namespace mcp_everything enabled. Ctrl-D to quit.\n", model)
+	fmt.Printf("droids chat — model %q, MCP namespace mcp_everything enabled. Ctrl-D to quit.\n", model.ID)
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for {
@@ -103,18 +112,33 @@ func main() {
 		if line == "exit" || line == "quit" {
 			return
 		}
-		if err := d.Send(context.Background(), line); err != nil {
+		execution, err := d.Prompt(ctx, droids.Input{
+			Content: []droids.InputContent{droids.TextInput{Text: line}},
+		}, droids.PromptOptions{})
+		if err != nil {
 			fatal(err)
 		}
-		<-turnDone // wait for the turn to finish before prompting again
+		outcome, err := execution.Wait(ctx)
+		if err != nil {
+			fatal(err)
+		}
+		if outcome.Error != nil {
+			fmt.Printf("\n  ✗ %s", outcome.Error.Message)
+		} else if outcome.Status != droids.ExecutionCompleted {
+			fmt.Printf("\n  ✗ %s", outcome.Status)
+		}
+		fmt.Println()
 	}
 }
 
 // render consumes the droid's event stream and prints a chat-like transcript.
-func render(events <-chan droids.Event, turnDone chan<- struct{}) {
+func render(events <-chan droids.EventEnvelope) {
 	printingAssistant := false
-	for ev := range events {
-		switch e := ev.(type) {
+	for envelope := range events {
+		switch e := envelope.Event.(type) {
+		case droids.MessageStart:
+			printingAssistant = false
+
 		case droids.MessageDelta:
 			if td, ok := e.Stream.(droids.StreamTextDelta); ok {
 				if !printingAssistant {
@@ -133,19 +157,6 @@ func render(events <-chan droids.Event, turnDone chan<- struct{}) {
 				status = "error"
 			}
 			fmt.Printf(" → %s", status)
-
-		case droids.ErrorEvent:
-			fmt.Printf("\n  ✗ %s\n", e.Message.ErrorMessage)
-
-		case droids.TurnStart:
-			printingAssistant = false
-
-		case droids.AgentEnd:
-			fmt.Println()
-			select {
-			case turnDone <- struct{}{}:
-			default:
-			}
 		}
 	}
 }
@@ -154,7 +165,7 @@ func render(events <-chan droids.Event, turnDone chan<- struct{}) {
 // short-lived ChatGPT OAuth access token; OPENAI_CODEX_ACCOUNT_ID is optional
 // because the sample can extract it from the token. DROIDS_MODEL overrides the
 // provider default.
-func selectProvider() (droids.Provider, string, error) {
+func selectProvider() (droids.ProviderConfig, string, error) {
 	model := os.Getenv("DROIDS_MODEL")
 	if token := os.Getenv("OPENAI_CODEX_ACCESS_TOKEN"); token != "" {
 		accountID := os.Getenv("OPENAI_CODEX_ACCOUNT_ID")
@@ -184,26 +195,28 @@ func selectProvider() (droids.Provider, string, error) {
 			fedRAMP = fedRAMP || enabled
 		}
 		if model == "" {
-			model = "gpt-5.6-sol"
+			model = "openai-codex/gpt-5.6-sol"
 		}
 		return droids.OpenAICodex{
 			Originator: "droids-chat",
-			AccessSource: droids.OpenAICodexAccessSourceFunc(func(context.Context) (droids.OpenAICodexAccess, error) {
-				return droids.OpenAICodexAccess{
-					AccessToken: token, AccountID: accountID, FedRAMP: fedRAMP,
-				}, nil
-			}),
+			Credentials: droids.OpenAICodexCredentials{
+				AccessToken:  token,
+				RefreshToken: os.Getenv("OPENAI_CODEX_REFRESH_TOKEN"),
+				IDToken:      os.Getenv("OPENAI_CODEX_ID_TOKEN"),
+				AccountID:    accountID,
+				FedRAMP:      fedRAMP,
+			},
 		}, model, nil
 	}
 	if key := os.Getenv("ANTHROPIC_API_KEY"); key != "" {
 		if model == "" {
-			model = "claude-haiku-4-5"
+			model = "anthropic/claude-haiku-4-5"
 		}
 		return droids.Anthropic{APIKey: key}, model, nil
 	}
 	if key := os.Getenv("OPENAI_API_KEY"); key != "" {
 		if model == "" {
-			model = "gpt-4o-mini"
+			model = "openai/gpt-4o-mini"
 		}
 		return droids.OpenAI{
 			APIKey:  key,
@@ -253,10 +266,10 @@ func fsTools() []droids.AnyTool {
 	}
 	wd := &workdir{cwd: start}
 
-	readFile := droids.NewTool(droids.Tool[pathArg]{
+	readFile := droids.MustTool(droids.Tool[pathArg]{
 		Name:        "read_file",
 		Description: "Read and return the contents of a text file.",
-		Execute: func(_ context.Context, args pathArg) (droids.ToolResult, error) {
+		Execute: func(_ context.Context, _ droids.ToolContext, args pathArg, _ droids.ToolUpdate) (droids.ToolResult, error) {
 			if args.Path == "" {
 				return droids.ToolResult{}, fmt.Errorf("path is required")
 			}
@@ -268,10 +281,10 @@ func fsTools() []droids.AnyTool {
 		},
 	})
 
-	listFiles := droids.NewTool(droids.Tool[pathArg]{
+	listFiles := droids.MustTool(droids.Tool[pathArg]{
 		Name:        "list_files",
 		Description: "List the entries in a directory (like ls). Empty path lists the current directory.",
-		Execute: func(_ context.Context, args pathArg) (droids.ToolResult, error) {
+		Execute: func(_ context.Context, _ droids.ToolContext, args pathArg, _ droids.ToolUpdate) (droids.ToolResult, error) {
 			dir := wd.get()
 			if args.Path != "" {
 				dir = wd.resolve(args.Path)
@@ -292,12 +305,12 @@ func fsTools() []droids.AnyTool {
 		},
 	})
 
-	changeDir := droids.NewTool(droids.Tool[pathArg]{
+	changeDir := droids.MustTool(droids.Tool[pathArg]{
 		Name:        "change_dir",
 		Description: "Change the current working directory for subsequent tool calls (like cd).",
 		// Mutates shared state; force the batch to serialize.
 		Mode: droids.ModeSequential,
-		Execute: func(_ context.Context, args pathArg) (droids.ToolResult, error) {
+		Execute: func(_ context.Context, _ droids.ToolContext, args pathArg, _ droids.ToolUpdate) (droids.ToolResult, error) {
 			if args.Path == "" {
 				return droids.ToolResult{}, fmt.Errorf("path is required")
 			}

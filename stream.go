@@ -1,6 +1,10 @@
 package droids
 
-import "context"
+import (
+	"context"
+	"errors"
+	"sync"
+)
 
 // stream.go — the provider streaming contract. A provider translates a
 // Request into a channel of StreamEvents that assemble into one
@@ -9,6 +13,8 @@ import "context"
 
 // Request is a single provider call: the neutral context plus per-call knobs.
 type Request struct {
+	// SessionID is a stable, opaque conversation identifier for provider affinity.
+	SessionID    string
 	SystemPrompt string
 	Messages     []Message
 	Tools        []ToolSchema
@@ -17,7 +23,12 @@ type Request struct {
 	// default); "none"/"off" explicitly disables reasoning; "minimal", "low",
 	// "medium", "high", "xhigh", and "max" request effort. Ignored by
 	// non-reasoning models.
-	Reasoning   string
+	Reasoning string
+	// ReasoningHistory preserves the original optional request setting and ordered
+	// context updates. Only supported public OpenAI models accept this projection.
+	ReasoningHistory *ReasoningHistory
+	// Temperature is an optional sampling preference. Providers may omit it
+	// when incompatible with the model or effective reasoning configuration.
 	Temperature *float64
 	// MaxTokens is omitted for models with provider-controlled output limits.
 	MaxTokens int
@@ -83,6 +94,9 @@ type StreamToolCallDelta struct {
 
 func (StreamToolCallDelta) isStreamEvent() {}
 
+// StreamToolCallEnd carries one complete tool call from the validated final
+// assistant message. Droid emits it once even when providers expose different
+// content-block completion events.
 type StreamToolCallEnd struct {
 	ContentIndex int
 	ToolCall     ToolCall
@@ -111,6 +125,41 @@ type Stream interface {
 	// It never returns a Go error — failures live in Message.StopReason /
 	// Message.ErrorMessage.
 	Result() AssistantMessage
+}
+
+// AssistantStream is the restart-safe public provider stream contract.
+type AssistantStream interface {
+	Events() <-chan StreamEvent
+	Result() (AssistantMessage, error)
+	Close() error
+}
+
+type assistantStreamAdapter struct {
+	stream     Stream
+	cancel     context.CancelFunc
+	resultOnce sync.Once
+	closeOnce  sync.Once
+	result     AssistantMessage
+	err        error
+	closeErr   error
+}
+
+func (s *assistantStreamAdapter) Events() <-chan StreamEvent { return s.stream.Events() }
+func (s *assistantStreamAdapter) Result() (AssistantMessage, error) {
+	s.resultOnce.Do(func() {
+		s.result = s.stream.Result()
+		if s.result.StopReason == StopReasonError || s.result.StopReason == StopReasonContextWindow {
+			s.err = errors.New(errText(s.result))
+		}
+	})
+	return s.result, s.err
+}
+func (s *assistantStreamAdapter) Close() error {
+	s.closeOnce.Do(func() {
+		s.cancel()
+		_, s.closeErr = s.Result()
+	})
+	return s.closeErr
 }
 
 // streamFn is the shape a provider's stream implementation satisfies. Kept as

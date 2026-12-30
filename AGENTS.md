@@ -1,88 +1,75 @@
 # AGENTS.md — droids
 
 Guidance for agents (and humans) working on this repository. Read this fully
-before making changes. See `VISION.md` for the design rationale and decision
-log; this file is the operational reference.
+before making changes. [`docs/spec.md`](docs/spec.md) is the normative API and
+behavioral specification, `VISION.md` explains the design, and `docs/adrs/`
+records consequential decisions.
 
 ## What this is
 
-`droids` is a standalone Go library for building agents. One import provides
-three composable, independently usable layers:
+`droids` is an application-neutral Go SDK for autonomous model agents. A droid
+owns its conversation state, model/tool loop, steering, queued prompts,
+retries, compaction, persistence coordination, and settlement. Applications
+configure, prompt, supervise, and observe droids; they do not drive individual
+model or tool cycles.
 
-```
-Storage      durable persistence + observability seam (Layer 3)
-Droid/loop   bounded multi-step tool loop, streaming, steering (Layer 2)
-Provider     model abstraction + multiprovider streaming (Layer 1)
-```
-
-Lineage: it distills [pi](https://github.com/earendil-works/pi)'s `pi-ai`
-(multiprovider streaming) and `pi-agent-core` (the agent loop) into idiomatic
-Go, plus the durability requirements from a server-side agent runtime. It is
-**not** a high-fidelity pi port — it starts with the OpenAI Responses provider
-and grows outward.
+[Kit](https://github.com/akonwi/kit) is the first consumer and depends on a
+tagged version of this module. A change Kit needs is made here, released with a
+tag, and then adopted by Kit.
 
 ## Layout
 
-| File | Responsibility |
-|------|----------------|
-| `message.go` | Neutral conversation vocabulary: `Message`, content blocks. |
-| `model.go` | `Model` metadata, request output limits, `Usage`/cost accounting. |
-| `model_catalog.go` / `model_catalog.json` | Embedded models.dev catalog, known-model accessors, dynamic refresh translation. |
-| `stream.go` | Provider streaming contract: `Request`, `StreamEvent`, `Stream`. |
-| `provider.go` | `Providers` registry + `NewProviders` (routes by model); `Provider` config interface. |
-| `provider_openai.go` | OpenAI Responses provider, backed by `openai-go`. |
-| `provider_openai_codex.go` | Experimental ChatGPT OAuth Codex Responses provider. |
-| `openaicodex/` | OAuth protocol primitives; applications own UI and credential persistence. |
-| `provider_anthropic.go` | Anthropic Messages provider, backed by `anthropic-sdk-go`. |
-| `provider_cloudflare.go` | Cloudflare AI Gateway decorator over OpenAI/Anthropic configs. |
-| `tool.go` | Generic `Tool[Args]` + `NewTool` erasing to `AnyTool`. |
-| `mcp/` | Optional progressive-disclosure adapter for MCP tool namespaces. |
-| `storage.go` | `Storage` seam + `MemoryStorage` (the default). |
-| `event.go` | Agent-level `Event` union emitted by session and per-run streams. |
-| `droid.go` | The `Droid` facade: `New`, text and structured-message `Send`/`Execute`/`Stream`, `Continue`, `ContinueStream`, `Steer`, `Abort`, `Events`, `Close`. |
-| `run.go` | Per-run event stream and reusable final result. |
-| `loop.go` | The bounded tool loop that drives turns. |
-| `cmd/chat` | A CLI REPL example for manual testing. |
-| `*_test.go` | Tests. `example_live_test.go` is build-tagged `live`. |
+| Area | Files and packages |
+|------|--------------------|
+| Domain vocabulary | `doc.go`, `message.go`, `sdk_types.go`, `prompt_command_input.go`, `ids.go`, `errors.go`, `event.go`, `usage.go` |
+| Runtime state machine | `droid.go`, `sdk_runtime.go`, `repeated_failures.go`, `sdk_loop.go`, `runtime_state.go`, `queue.go`, `interaction.go`, `fork.go`, `reconfigure.go` |
+| Context management | `compaction*.go`, `sdk_compaction.go`, `context_adaptation.go`, `reasoning_history.go`, `prompt_cache.go` |
+| Memory recall | `memory*.go` |
+| Store contract | `store.go`, `memory_store.go`, `canonical_codec.go`; `sqlitestore/` |
+| Tools | `tool.go`, `ask_tools.go`, `memory_tools.go` |
+| Providers | `provider.go`, `stream.go`, `pipe_stream.go`, `provider_*.go`, `model*.go`, `model_catalog*.json` |
+| Images and attachments | `image_*.go`, `display_attachment.go`, `internal/imageprep/` |
+| Optional packages | `alarm/`, `mcp/`, `anthropicoauth/`, `openaicodex/` |
+| Test support | `droidstest/` (scripted fake and Store conformance) |
+| Example | `cmd/chat` (terminal chat for manual testing) |
+| Tooling | `internal/cmd/modelcatalog` (`go generate ./...` refreshes the embedded catalogs) |
 
 ## Architecture invariants — do not break these
 
-1. **Two distinct event protocols, kept separate.**
-   - `StreamEvent` (`stream.go`) is the *provider* layer: `StreamStart` → deltas
-     → exactly one `StreamDone` **or** `StreamError`. Providers must encode
-     failures as `StreamError` (with `StopReason` error/aborted), never as a
-     returned Go error.
-   - `Event` (`event.go`) is the *agent* layer emitted by `Droid.Events()` or
-     `Run.Events()`. The loop consumes `StreamEvent`s and re-emits
-     higher-level `Event`s.
-2. **Sealed interfaces.** `Message`, `Content`, `StreamEvent`, and `Event` are
-   sealed via unexported marker methods (`isMessage()`, `isContent()`, etc.).
-   Add a variant by defining the struct and the marker method. Consumers
-   type-switch on concrete types.
-3. **Two agent event scopes.** `Droid.Events()` is one long-lived channel per
-   droid, created lazily and closed only at shutdown. `Run.Events()` is scoped
-   to one run and closes when that run ends; those events are delivered
-   exclusively to the per-run stream. If neither is requested, the loop still
-   runs and persists.
-4. **Persistence is independent of the event channel.** The loop appends to
-   `Storage` on every completed message regardless of whether events are being
-   consumed. `Storage` defaults to `MemoryStorage`; it is never nil after `New`.
-5. **Providers translate only at the edge.** The loop, storage, and events see
-   only neutral types (`message.go`). Wire/SDK types stay inside `provider_*.go`.
-6. **Layers stay visible.** `Droid` composes `Providers` + loop + `Storage`; it
-   must not hide them. `Providers` is usable standalone for raw streaming.
-7. **`context.Context` threads through** all blocking calls. `Abort()` is
-   ergonomic sugar over cancelling the active run's context.
+1. **Application-neutral.** No package imports Kit or any other application.
+   `public_boundary_test.go` enforces this for Kit; keep host concerns
+   (credential persistence, UI, transport protocols) behind interfaces the
+   application implements.
+2. **One state machine.** The droid owns admission, execution, retries,
+   compaction, and settlement. Do not add APIs that let callers run individual
+   model cycles or tool batches.
+3. **Durable acknowledgement.** An operation that acknowledges admission has
+   committed it to the Store. Compound transitions commit atomically through
+   revision-checked Store commits; tool calls are admitted durably before they
+   run.
+4. **Equivalent stores.** `MemoryStore` and `sqlitestore` implement the same
+   contract and pass the same conformance suite in `droidstest`. The root
+   package never imports `sqlitestore`; one SQLite Store holds exactly one
+   conversation.
+5. **Providers translate only at the edge.** The runtime, Store, and events see
+   only neutral types. Wire and SDK types stay inside `provider_*.go`. A
+   provider encodes failures in its stream, not as returned Go errors.
+6. **Sealed unions.** `Message`, `Content`, `StreamEvent`, `Event`, and similar
+   interfaces are sealed by unexported marker methods. Consumers type-switch on
+   concrete types.
+7. **Bounded concurrency.** Thread `context.Context` through blocking work, make
+   goroutine ownership and channel closure explicit, and keep steering,
+   boundary, and subscriber buffers finite.
 
 ## Adding a provider
 
-1. Add `provider_<name>.go` with a config struct implementing `Provider`
-   (`build() (providerEntry, error)`).
-2. Translate `Request` → wire format and the wire stream → `StreamEvent`s. Use a
-   `pipeStream` (see `provider_openai.go`) as the `Stream` implementation.
-3. Encode all failures as `StreamError`; set `StopReasonAborted` when `ctx` is
-   done.
-4. `Providers` is an interface — no changes needed to the registry.
+1. Add `provider_<name>.go` with a config type implementing `ProviderConfig`,
+   or adapt an existing implementation with `AdaptProvider`.
+2. Translate `Request` to the wire format and the wire stream to
+   `StreamEvent`s, using `pipeStream` for the `Stream` implementation.
+3. Encode every failure as a stream error, marking cancellation as aborted.
+4. Declare the provider's image policy, caching, and model catalog behavior,
+   and update `docs/spec.md`.
 
 ## Validation (run before every commit)
 
@@ -91,21 +78,33 @@ gofmt -l .        # must print nothing
 go build ./...
 go vet ./...
 go test ./...
+go test -race ./...
 ```
 
-The live smoke test is opt-in and hits a real endpoint:
+The live tests are opt-in, build-tagged `live`, and call real endpoints with
+keys from the environment (see each `*_live_test.go`):
 
 ```sh
 OPENAI_API_KEY=sk-... go test -tags live -run TestLive -v ./...
-OPENAI_CODEX_ACCESS_TOKEN=eyJ... go test -tags live -run TestLiveOpenAICodex -v ./...
 ```
+
+## Releases
+
+The module is pre-1.0 and released with semantic version tags (`vX.Y.Z`) on
+`main`. Breaking API changes bump the minor version and are called out in the
+commit (`feat!:` or a `BREAKING CHANGE:` footer). Consumers, including Kit,
+pin a tagged version; never ask them to depend on an untagged commit.
 
 ## Conventions
 
 - Standard Go style; keep exported identifiers documented.
+- Keep the module CGO-free.
+- Keep SQLite transactions short and preserve foreign-key enforcement.
+- Record consequential decisions as ADRs in `docs/adrs/` (see
+  `docs/README.md`), and keep `docs/spec.md` current with API changes.
 - Commit with Conventional Commits — see `.agents/skills/commit/SKILL.md`.
 - Prefer surgical edits. Keep the neutral core provider-agnostic.
 
-## Deferred work (define the seam now, implement later)
+## Deferred work
 
 Tracked as a checklist in `BACKLOG.md`.

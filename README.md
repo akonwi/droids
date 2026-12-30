@@ -1,19 +1,8 @@
-# droids
+# Droids
 
-A reusable Go agent library. One import gives you a multiprovider LLM
-abstraction, a bounded tool-calling loop, and a durable-persistence seam —
-composed behind a small `Droid` facade, but usable layer by layer.
-
-```
-Storage      durable persistence + observability seam   (Layer 3)
-Droid/loop   bounded multi-step tool loop, streaming     (Layer 2)
-Providers    model abstraction + multiprovider streaming (Layer 1)
-```
-
-Its design distills [pi](https://github.com/earendil-works/pi)'s `pi-ai`
-(multiprovider streaming) and `pi-agent-core` (the agent loop) into idiomatic
-Go. See [`VISION.md`](./VISION.md) for the rationale and [`AGENTS.md`](./AGENTS.md)
-for the architecture invariants.
+Droids is an application-neutral Go SDK for building autonomous model agents.
+A droid owns its conversation state, model/tool loop, retries, compaction,
+persistence coordination, and execution lifecycle.
 
 ## Install
 
@@ -21,7 +10,7 @@ for the architecture invariants.
 go get github.com/akonwi/droids
 ```
 
-Requires Go 1.26+.
+Droids requires Go 1.26 or newer.
 
 ## Quick start
 
@@ -31,455 +20,349 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
+	"os"
 
 	"github.com/akonwi/droids"
 )
 
 func main() {
-	providers, err := droids.NewProviders(droids.OpenAI{APIKey: "sk-..."})
+	ctx := context.Background()
+
+	providers, err := droids.NewProviders(droids.OpenAI{
+		APIKey: os.Getenv("OPENAI_API_KEY"),
+	})
 	if err != nil {
-		panic(err)
+		log.Fatal(err)
+	}
+	model, err := providers.Resolve("openai/gpt-4.1-mini")
+	if err != nil {
+		log.Fatal(err)
 	}
 
-	weather := droids.NewTool(droids.Tool[struct {
-		City string `json:"city" jsonschema:"description=City name"`
-	}]{
-		Name:        "get_weather",
-		Description: "Get the current weather for a city.",
-		Execute: func(_ context.Context, args struct {
-			City string `json:"city" jsonschema:"description=City name"`
-		}) (droids.ToolResult, error) {
-			return droids.ToolText("22°C and sunny in " + args.City), nil
+	agent, err := droids.Spawn(ctx, "example-conversation", droids.Config{
+		Model:        model,
+		SystemPrompt: "Be concise and helpful.",
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer agent.Close()
+
+	execution, err := agent.Prompt(ctx, droids.Input{
+		Content: []droids.InputContent{
+			droids.TextInput{Text: "Explain context cancellation in Go."},
 		},
-	})
-
-	d, err := droids.New(droids.Options{
-		Providers:    providers,
-		Model:        "gpt-4o-mini",
-		SystemPrompt: "You are concise.",
-		Tools:        []droids.AnyTool{weather},
-		MaxTokens:    1024,
-	})
+	}, droids.PromptOptions{})
 	if err != nil {
-		panic(err)
+		log.Fatal(err)
 	}
-	defer d.Close()
 
-	msg, err := d.Execute(context.Background(), "What's the weather in Paris?")
+	outcome, err := execution.Wait(ctx)
 	if err != nil {
-		panic(err)
+		log.Fatal(err)
 	}
-	fmt.Println(msg.Text())
+	fmt.Printf("status: %s\nmessage: %#v\n", outcome.Status, outcome.FinalMessage)
 }
 ```
 
-## Providers
+When no Store is supplied, each droid uses an in-memory store.
 
-Compose one or more provider configs into a `Providers` registry that routes
-each request to the provider that owns the model. Model ids resolve bare
-(`"gpt-4o"`) or namespaced (`"openai/gpt-4o"`) to disambiguate.
+## Add a typed tool
 
-```go
-providers, _ := droids.NewProviders(
-	droids.OpenAI{APIKey: openaiKey},
-	droids.Anthropic{APIKey: anthropicKey},
-)
-```
-
-| Provider | Config | Backing SDK |
-|----------|--------|-------------|
-| OpenAI Responses (and Responses-compatible endpoints) | `droids.OpenAI{}` | `openai-go` |
-| OpenAI Codex through a ChatGPT subscription (experimental) | `droids.OpenAICodex{}` | `openai-go` + `openaicodex` OAuth helpers |
-| Anthropic Messages | `droids.Anthropic{}` | `anthropic-sdk-go` |
-
-Each provider owns an embedded models.dev catalog containing model context and
-input/output limits, reasoning support, modalities, and pricing. Callers do not
-register model metadata. `OpenAIModels`/`OpenAIModel`,
-`OpenAICodexModels`/`OpenAICodexModel`, and
-`AnthropicModels`/`AnthropicModel` expose fresh copies of the built-in entries.
-
-Refresh the registered catalogs explicitly when current models are needed:
+Tool argument schemas are derived from Go types and `jsonschema` tags. Explicit
+JSON Schema can also be supplied through `Tool.Parameters`.
 
 ```go
-if err := providers.RefreshModels(ctx); err != nil {
-	// The embedded catalog remains usable.
+type weatherArgs struct {
+	City string `json:"city" jsonschema:"required,description=city name"`
 }
-```
 
-Refreshes fetch `https://models.dev/api.json`, overlay complete entries, and
-leave the previous catalog unchanged on failure. Maintainers update the
-embedded fallback with `go generate ./...`. A refresh affects subsequent
-model resolutions and newly created Droids; an existing Droid retains the model
-metadata resolved when it was created. Point `OpenAI.BaseURL` at a proxy for the
-OpenAI Responses model family, and `Anthropic.BaseURL` at a proxy for the
-Anthropic Messages model family. OpenAI Codex uses a separate reviewed static
-catalog because ChatGPT entitlement is not represented by models.dev.
+weather := droids.MustTool(droids.Tool[weatherArgs]{
+	Name:        "weather",
+	Description: "Get the current weather for a city.",
+	Execute: func(
+		ctx context.Context,
+		toolCtx droids.ToolContext,
+		args weatherArgs,
+		update droids.ToolUpdate,
+	) (droids.ToolResult, error) {
+		return droids.ToolText("Sunny in " + args.City), nil
+	},
+})
 
-### OpenAI Codex through ChatGPT
-
-`OpenAICodex` targets the experimental ChatGPT Codex Responses backend. It uses
-a short-lived OAuth access token rather than an OpenAI project API key:
-
-```go
-providers, err := droids.NewProviders(droids.OpenAICodex{
-	Originator: "my-app",
-	AccessSource: droids.OpenAICodexAccessSourceFunc(func(ctx context.Context) (droids.OpenAICodexAccess, error) {
-		credential, err := myCredentialStore.CurrentCodexAccess(ctx)
-		if err != nil {
-			return droids.OpenAICodexAccess{}, err
-		}
-		return droids.OpenAICodexAccess{
-			AccessToken: credential.AccessToken,
-			AccountID:   credential.AccountID,
-			ExpiresAt:   credential.ExpiresAt,
-			FedRAMP:     credential.FedRAMP,
-		}, nil
-	}),
+agent, err := droids.Spawn(ctx, "tool-example", droids.Config{
+	Model: model,
+	Tools: []droids.AnyTool{weather},
 })
 ```
 
-The source runs for every model call so applications can refresh credentials
-without rebuilding the registry. Refresh tokens and persistence stay with the
-application. The `github.com/akonwi/droids/openaicodex` package provides PKCE,
-device-code, exchange, account-id extraction, and refresh primitives, but no UI
-or credential storage.
+A tool call is durably admitted before execution. Hooks can enforce policy or
+transform results with `Config.BeforeToolCall` and `Config.AfterToolCall`.
 
-Use namespaced ids such as `openai-codex/gpt-5.6-sol` when ordinary OpenAI is
-also registered. Codex model availability depends on the ChatGPT account. Its
-catalog intentionally reports no dollar cost because subscription usage is not
-public API token billing. ChatGPT currently rejects the public Responses
-`max_output_tokens` field, so Codex models report a provider-controlled output
-limit and reject an explicit `Options.MaxTokens`. The provider has no base-URL
-or arbitrary-header option, does not follow redirects, and currently supports
-SSE only. See
-[ADR 0005](./docs/adrs/0005-openai-codex-provider.md) for the experimental API
-and security boundaries.
+## Durable SQLite conversations
 
-### Cloudflare AI Gateway
-
-The gateway is transport in front of the real providers, so it's a decorator
-over the provider configs. The native Cloudflare `openai` endpoint supports the
-Responses API and retains the OpenAI model catalog:
+The SQLite adapter is CGO-free and stores one conversation per database file.
+Each live droid must receive its own Store instance.
 
 ```go
-gw := droids.CloudflareGateway{AccountID: "...", GatewayID: "...", Token: "..."}
+import "github.com/akonwi/droids/sqlitestore"
 
-providers, _ := droids.NewProviders(
-	gw.OpenAI(droids.OpenAI{APIKey: openaiKey}),
-	gw.Anthropic(droids.Anthropic{APIKey: anthropicKey}),
-)
-
-```
-
-## Images and files
-
-User messages can carry unnamed images and named files from HTTPS or inline
-data URLs. Applications remain responsible for storing, authorizing, and
-resolving durable attachment records before constructing messages.
-
-```go
-report, err := droids.NewFileURL(
-	"report.pdf",
-	"application/pdf",
-	"https://files.example/report.pdf?signature=...",
-)
+store, err := sqlitestore.Open(ctx, sqlitestore.Options{
+	Path: "./conversations/example.sqlite",
+})
 if err != nil {
-	return err
+	log.Fatal(err)
 }
+defer store.Close()
 
-message := droids.UserMessage{Content: []droids.Content{
-	droids.TextContent{Text: "Summarize this report."},
-	report,
-	droids.NewImageData("image/png", imageBytes),
-}}
-run, err := droid.StreamMessage(ctx, message)
+agent, err := droids.Spawn(ctx, "durable-example", droids.Config{
+	Store: store,
+	Model: model,
+})
 ```
 
-OpenAI Responses maps named images to image inputs and other files to file
-inputs. Provider/model attachment support remains authoritative; unsupported
-content produces a `StreamError` rather than being discarded. Signed URLs
-should be regenerated when rebuilding a transcript, not persisted as durable
-application attachment identifiers.
+Calling `Spawn` again with the same conversation ID and Store restores its
+state. Interrupted work is restored as recoverable rather than resumed without
+application supervision.
 
-## Tools
+## Queue prompts
 
-Tools are generic over their argument type; the JSON Schema is derived from the
-struct by reflection (override with `Parameters`). Arguments are JSON-decoded
-before `Execute`.
+`Enqueue` admits a prompt to start the droid's next turn. When the droid is
+idle and nothing is queued, the prompt starts a turn at once; otherwise it
+waits and starts after the current turn settles, in admission order.
 
 ```go
-type Args struct {
-	Path string `json:"path" jsonschema:"description=File path"`
-}
+admission, err := agent.Enqueue(ctx, droids.Input{
+	Content: []droids.InputContent{droids.TextInput{Text: "Then summarize it."}},
+}, droids.QueueOptions{Metadata: draftJSON})
+```
 
-read := droids.NewTool(droids.Tool[Args]{
-	Name:        "read_file",
-	Description: "Read a text file.",
-	Execute: func(ctx context.Context, a Args) (droids.ToolResult, error) {
-		data, err := os.ReadFile(a.Path)
-		if err != nil {
-			return droids.ToolResult{}, err
-		}
-		return droids.ToolText(string(data)), nil
+`Queue` lists the waiting prompts with their metadata, `Withdraw` removes
+them, and `Promote` steers queued user prompts into the running turn. The queue
+is durable. `EnqueueBoundary` puts external context in the same FIFO without
+treating it as user input or allowing it to be promoted to steering.
+A queue that `Spawn` restores, or that a provider policy stop leaves behind,
+is held until the application calls `StartQueue` or queues another prompt.
+
+## Ask the person
+
+A tool can require approval before it runs. The turn waits, even across
+restarts, until the person answers:
+
+```go
+deleteTool := droids.MustTool(droids.Tool[DeleteArgs]{
+	Name:                "delete_file",
+	RequireConfirmation: true, // asks "Allow delete_file?" with the arguments
+	Execute:             deleteFile,
+})
+```
+
+`Confirm` decides per call and can write the question. `Interactions` lists
+pending questions and `Respond` answers them. Code that is already running
+asks with `Ask`, and `ConfirmTool`, `InputTool`, `SelectTool`, and `GuidedTool`
+let the model ask.
+
+## Set alarms
+
+Opt in with `github.com/akonwi/droids/alarm` to let a Droid schedule a future turn. Give the
+scheduler its own SQLite file and a host callback that finds or reopens a
+conversation by ID:
+
+```go
+scheduler, err := alarm.Open(ctx, alarm.Options{
+    Path:      "./alarms.sqlite",
+    WithDroid: conversations.WithDroid,
+})
+if err != nil {
+    return err
+}
+config.Tools = append(config.Tools, scheduler.Tools()...)
+```
+
+`WithDroid` calls the provided delivery function on the live Droid and returns
+its result. The host keeps any admitted turn alive after the callback returns.
+Close the scheduler before shutting down the host's Droids.
+
+`set_alarm` takes a delay in seconds and a note, with an optional fixed repeat
+interval. `list_alarms` and `cancel_alarm` only operate on the calling
+conversation's alarms. A firing enters the same durable FIFO as user
+follow-ups, but starts a context-only turn, not a user turn. An idle Droid
+with an empty queue starts the alarm turn immediately. The host manages queue
+recovery with `StartQueue`, as it does for user follow-ups. Reopening the alarm
+database delivers overdue alarms; a recurring alarm fires once for missed
+occurrences and then resumes its original cadence. The host must be running to deliver alarms. Use a durable
+Droid store too if firing retries must not start duplicate turns across process
+restarts.
+
+## Recall memory
+
+Compaction replaces a droid's active context but never its history, so a
+droid can look back at anything it was shown or said, including tool output a
+summary left out. `SearchMemory` finds earlier messages that contain every
+term of a query, newest first, with snippets and a `MemoryRef` for each.
+`ReadMemory` returns the exact text around a reference. Each call is bounded:
+a search examines at most 2,000 messages and 4 MiB of stored messages, or one
+message larger than that, and says where to continue, and a read returns at
+most 24 KiB.
+
+Memory is the model's view of its own conversation. It leaves out thinking,
+provider metadata, tool result details, file data, compaction summaries, and
+its own searches and reads. `History` remains the complete record.
+
+A Store that implements `MemoryIndex`, as MemoryStore and sqlitestore do,
+keeps a derived full-text index that searches extend as they need it, so a
+search reads only candidate messages.
+
+Give the model these as tools with the names you choose:
+
+```go
+agent, err := droids.Spawn(ctx, "example-conversation", droids.Config{
+	Model: model,
+	Tools: []droids.AnyTool{
+		droids.SearchMemoryTool("search_memory"),
+		droids.ReadMemoryTool("read_memory"),
 	},
 })
 ```
 
-Batches of tool calls execute in **parallel** by default; mark a tool
-`Mode: droids.ModeSequential` (or set `Options.ToolExecution`) to serialize.
-Tool results are always appended to the transcript in the model's requested
-order, while live events fire in completion order. Set `ToolResult.IsError` for
-an application-level failure whose content and details should still be
-preserved for the model and observers.
+## Test a Droids SDK consumer
 
-### MCP namespaces
-
-The optional `github.com/akonwi/droids/mcp` package exposes each configured MCP
-server as one progressively disclosed namespace tool. The model initially sees
-small tools such as `mcp_github` rather than every remote schema, then uses
-`list`, `search`, `describe`, and `call` within the chosen namespace.
-Connections and tool metadata are loaded lazily.
+Use `droidstest` to replace the Droids SDK boundary in tests, rather than
+setting up a provider or store. Give your application an interface containing
+only the `*droids.Droid` methods it uses; both `*droids.Droid` and
+`*droidstest.ScriptedDroid` can satisfy that interface.
 
 ```go
-manager, err := droidsmcp.NewManager(droidsmcp.Server{
-	Name:        "github",
-	Description: "GitHub repositories, issues, and pull requests",
-	Transport: func(ctx context.Context) (sdkmcp.Transport, error) {
-		return &sdkmcp.StreamableClientTransport{
-			Endpoint:     "https://example.com/mcp",
-			OAuthHandler: oauthHandler, // configured and persisted by the application
-		}, nil
-	},
-})
+fake, err := droidstest.NewReply("Hello from the test")
 if err != nil {
-	panic(err)
+    t.Fatal(err)
 }
-defer manager.Close()
-
-d, err := droids.New(droids.Options{
-	Providers: providers,
-	Model:     "gpt-4o-mini",
-	Tools:     append(localTools, manager.Tools()...),
-})
-```
-
-The package uses the official MCP Go SDK and accepts any SDK transport. MCP
-transports are single-use, so `Server.Transport` is a factory. OAuth browser
-interaction and credential persistence remain application-owned; provide a
-configured SDK `OAuthHandler` through the transport factory.
-
-### Hooks
-
-`BeforeToolCall` can reject a call or short-circuit it with a cached result;
-`AfterToolCall` can rewrite the result. Hook errors degrade to an error tool
-result rather than crashing the loop. A rejection becomes an error tool result
-that the model observes, and the run continues.
-
-To reject this call and also stop before another model turn, return
-`Reject: true` and cancel the run context or call `Abort()` inside the hook;
-cancelling after observing an event may be too late. Cancellation is
-cooperative and does not stop already-running or same-batch tools that ignore
-their context. The rejection result is persisted, so reconstruct the desired
-transcript before using `Continue` rather than appending a second result for the
-same call.
-
-```go
-d, _ := droids.New(droids.Options{
-	// ...
-	BeforeToolCall: func(ctx context.Context, in droids.BeforeToolContext) (droids.BeforeToolResult, error) {
-		if !allowed(in.ToolCall.Name) {
-			return droids.BeforeToolResult{Reject: true, Reason: "not permitted"}, nil
-		}
-		return droids.BeforeToolResult{}, nil
-	},
-})
-```
-
-## Streaming vs one-shot
-
-`Execute` blocks and returns the final message — ideal for synchronous,
-non-streamed work. To stream one run, use `Stream`; the returned `Run` event
-channel closes when that run ends, so an ordinary range loop is sufficient:
-
-```go
-run, err := d.Stream(ctx, "message ...")
+t.Cleanup(func() { _ = fake.Close() })
+turn, err := fake.Prompt(t.Context(), droids.Input{Content: []droids.InputContent{
+    droids.TextInput{Text: "Hello"},
+}}, droids.PromptOptions{})
 if err != nil {
-	return err
+    t.Fatal(err)
 }
-
-for ev := range run.Events() {
-	switch e := ev.(type) {
-	case droids.MessageDelta:
-		if td, ok := e.Stream.(droids.StreamTextDelta); ok {
-			fmt.Print(td.Delta)
-		}
-	case droids.ToolExecutionEnd:
-		fmt.Printf("tool %s done\n", e.ToolName)
-	case droids.TurnEnd:
-		// one assistant turn + its tool results
-	case droids.ErrorEvent:
-		fmt.Println("error:", e.Message.ErrorMessage)
-	}
-}
-
-message, err := run.Result()
-```
-
-For a long-lived interactive session, use `Send`/`Steer`/`Abort` with
-`Droid.Events()`:
-
-```go
-events := d.Events()
-d.Send(ctx, "message ...")       // starts a run, or queues behind one
-d.Steer("actually, focus on X")  // inject between turns of the active run
-d.Abort()                         // interrupt the active run
-```
-
-`Droid.Events()` is session-scoped: it returns the same channel on every call
-and closes only when the droid finishes shutting down. Stop consuming each run
-on `AgentEnd`; do not range over it expecting per-run closure. `Stream` events
-are delivered to the returned `Run` rather than `Droid.Events()`. If neither
-event API is requested, the loop still runs and persists.
-
-## Storage
-
-`Storage` (`Load` + `Append`) persists and rehydrates a session's transcript.
-It defaults to in-memory; back it with your own implementation for durable
-runs. The loop appends on every completed message, independent of the event
-channel.
-
-```go
-d, _ := droids.New(droids.Options{
-	Providers: providers,
-	Model:     "gpt-4o-mini",
-	Storage:   myPostgresStore, // implements droids.Storage
-	Session:   "run-42",        // rehydrates on New
-})
-```
-
-## Context compaction
-
-Droids can detect context pressure from the resolved model's `ContextWindow`,
-the rendered request, and reserved output capacity. Applications may provide an
-optional compaction hook that returns a smaller active transcript:
-
-```go
-d, err := droids.New(droids.Options{
-	Providers: providers,
-	Model:     "openai/gpt-5.4",
-	MaxTokens: 16_000,
-	Compact: func(ctx context.Context, req droids.CompactionRequest) (droids.CompactionResult, error) {
-		summary, err := summarizeAndPersist(ctx, req.Messages)
-		if err != nil {
-			return droids.CompactionResult{}, err
-		}
-		return droids.CompactionResult{
-			Applied: true,
-			Messages: append([]droids.Message{summary}, recentTail(req.Messages)...),
-		}, nil
-	},
-})
-```
-
-`Model.ContextWindow`, `Model.MaxInputTokens`, and `Model.MaxOutputTokens` are
-provider capabilities sourced from the catalog. `Options.MaxTokens` is the
-actual per-request output allowance and is capped by `MaxOutputTokens`. Zero
-defaults to 4096; reasoning modes requiring a larger allowance must set it
-explicitly. Models whose `OutputLimitMode` is `OutputLimitProviderControlled`
-do not accept an explicit allowance; Droids uses its internal default only for
-context reservation.
-
-The hook runs proactively before the first provider request of a normal run
-when estimated input plus reserved output reaches 80% of the model context
-window, or when estimated input reaches 80% of a stricter input-only limit. It
-may also run once after a provider-confirmed input context overflow, followed
-by one retry. Omit `Compact` to keep the existing provider behavior.
-
-Droids replaces only its active in-memory context. It never deletes or rewrites
-`Storage`; durable applications own checkpoint persistence and should make
-future `Storage.Load` calls reconstruct the checkpoint plus its raw tail. Hook
-implementations may use another in-memory Droid with a fast summarization model,
-but that Droid should omit `Compact` to avoid recursive compaction. Hooks that
-batch messages can use `EstimateMessagesTokens` to apply the same conservative,
-provider-neutral approximation as Droids' pressure detection.
-
-`CompactionStart` and `CompactionEnd` events expose context estimates and whether
-a replacement was applied without exposing summary content. Estimates are
-provider-neutral and currently approximate. The embedded catalogs provide the
-limits required for proactive detection; provider-overflow recovery remains the
-fallback.
-
-## Human-in-the-loop continuation
-
-After userland approves and executes a gated tool, persist its
-`ToolResultMessage`, close the prior droid (or reconstruct in a new process),
-then reconstruct the droid so it reloads the transcript and continue without
-injecting another user message:
-
-```go
-err := store.Append(ctx, sessionID, droids.ToolResultMessage{
-	ToolCallID: approvedCall.ID,
-	ToolName:   approvedCall.Name,
-	Content:    []droids.Content{droids.TextContent{Text: resultText}},
-})
+outcome, err := turn.Wait(t.Context())
 if err != nil {
-	return err
+    t.Fatal(err)
 }
+// outcome.FinalMessage holds the canned assistant message.
+_ = outcome
+```
 
-d, err := droids.New(droids.Options{
-	Providers: providers,
-	Model:     model,
-	Storage:   store,
-	Session:   sessionID,
-})
-if err != nil {
-	return err
+Build a scripted conversation by listing expected calls and actions in order:
+
+```go
+script := droidstest.Script{
+    droidstest.ExpectPrompt{Text: "Summarize the report"},
+    droidstest.TextDelta("The report "),
+    droidstest.TextDelta("shows"),
+    droidstest.Fail("Upstream closed mid-reply"),
+    droidstest.ExpectPrompt{Text: "Try again"},
+    droidstest.TextDelta("Here is the summary."),
+    droidstest.Complete{},
 }
-defer d.Close()
+fake, err := droidstest.NewScriptedDroid(script)
+```
 
-if wantEvents {
-	run, err := d.ContinueStream(ctx)
-	if err != nil {
-		return err
-	}
-	for event := range run.Events() {
-		handle(event)
-	}
-	message, err := run.Result()
-	// use message
-} else {
-	message, err := d.Continue(ctx)
-	// use message
+A matched call releases consecutive actions up to the next expected call; the
+fake does not sleep or run a background execution loop. `Request` with a
+script-local key can appear before or between text chunks. `ExpectResponse`
+uses that key and a `droids.Answer` to gate the next actions. The caller sees
+the generated request ID in `Snapshot` or `Subscribe`, not the key.
+
+Subscribe with `IncludeTransient: true` **before** the call that releases text
+to see its chunks. `Submissions()` records accepted calls in order. Unexpected
+calls leave the script unchanged. This fixture supports text prompts, confirm
+and text-input requests, and successful or failed turns. It does not simulate
+provider retries, queueing, or steering.
+
+Tool and context steps use existing Droids types:
+
+```go
+script := droidstest.Script{
+    droidstest.Boundary{Message: droids.BoundaryMessage{
+        ID: "note-1", Kind: "inventory_note",
+        Content: []droids.InputContent{droids.TextInput{Text: "Use the latest count."}},
+    }},
+    droidstest.ExpectPrompt{Text: "Check the inventory"},
+    droidstest.ToolCall{Call: droids.ToolCall{
+        ID: "lookup-1", Name: "lookup_inventory", Arguments: []byte(`{"item":"pencil"}`),
+    }},
+    droidstest.ToolResult{ID: "lookup-1", Result: droids.ToolText("12 pencils")},
+    droidstest.TextDelta("There are 12 pencils."),
+    droidstest.Complete{},
 }
 ```
 
-The transcript must end with a complete, source-ordered batch of tool results
-matching every tool call in the preceding assistant message. Continuations get
-a fresh `MaxSteps` budget. Pending steering is retained for the next normal
-`Execute`/`Stream` run rather than injected into the continuation.
+Tool steps emit call, start, and completion events and persist the canned
+result. They never look up or execute a tool. A boundary starts pending and
+joins history on the next prompt or when a new assistant message starts.
+`BoundaryStatus` reports that transition; boundaries are injected by the
+script, not by calls to `Inform`.
+
+## Package layout
+
+```text
+droids                 runtime, domain types, providers, tools, MemoryStore
+droids/alarm           opt-in durable conversation alarms
+droids/sqlitestore     CGO-free SQLite Store and migrations
+droids/droidstest      scripted SDK fake and Store conformance support
+droids/mcp             MCP namespace tools and transport contracts
+droids/anthropicoauth  Anthropic OAuth protocol helpers
+droids/openaicodex     OpenAI Codex OAuth protocol helpers
+```
+
+Each path is relative to the module, `github.com/akonwi/droids`. Packages
+below `internal` are implementation details.
+
+## Runtime model
+
+```text
+Storage      durable conversation and event boundary
+Droid        autonomous model/tool loop and lifecycle
+Providers    model discovery, routing, and wire translation
+```
+
+After `Prompt` admits input, the droid runs until it completes, fails, pauses,
+is aborted, or becomes recoverable. Applications observe execution through the
+returned handle, snapshots, and event subscriptions; they do not drive
+individual model or tool cycles.
+
+The SDK includes providers for OpenAI Responses, OpenAI Codex, Anthropic,
+Google Gemini (the Interactions API), Cloudflare AI Gateway, OpenCode Zen,
+OpenCode Go, and SubQ Savant (stateless Chat Completions). Custom providers can implement
+`Provider` directly or use `AdaptProvider`.
+
+The module is pre-1.0. Consumers should pin a version when depending on its
+public API.
 
 ## Example
 
-A CLI chat REPL with read-only filesystem tools lives in
-[`cmd/chat`](./cmd/chat):
+[`cmd/chat`](cmd/chat/main.go) is a terminal chat for trying a droid against a
+real provider, with read-only filesystem tools and the MCP `everything` test
+server (it needs `npx`):
 
 ```sh
-OPENAI_API_KEY=sk-...            go run ./cmd/chat
-ANTHROPIC_API_KEY=sk-...         go run ./cmd/chat
-OPENAI_CODEX_ACCESS_TOKEN=eyJ... go run ./cmd/chat
+OPENAI_API_KEY=sk-... go run ./cmd/chat
+ANTHROPIC_API_KEY=sk-... go run ./cmd/chat
+OPENAI_CODEX_ACCESS_TOKEN=... go run ./cmd/chat
 ```
 
-For the Codex sample, `OPENAI_CODEX_ACCOUNT_ID` is optional when it can be
-extracted from the access token. Regulated accounts should also provide
-`OPENAI_CODEX_ID_TOKEN` or set `OPENAI_CODEX_FEDRAMP=true` so the required
-routing header is retained. The sample intentionally does not persist or
-refresh credentials.
+Set `DROIDS_MODEL` to choose a model, such as `openai/gpt-4.1-mini`.
 
-The chat example includes the official MCP everything test server and requires
-Node.js with `npx`. Try: `Search the everything MCP namespace for an echo tool,
-describe it, then call it with hello from droids.` The server starts lazily on
-the first namespace operation and exits when chat closes.
+## Documentation
 
-## License
+- [`docs/spec.md`](docs/spec.md): the API and behavioral specification
+- [`VISION.md`](VISION.md): design rationale
+- [`AGENTS.md`](AGENTS.md): contributor guidance and invariants
+- [`docs/adrs/`](docs/adrs/): architecture decisions
 
-TBD.
+Releases before v0.5.0 had an earlier, smaller API. The runtime described here
+was developed inside [Kit](https://github.com/akonwi/kit), its first consumer,
+and moved back to this repository for v0.5.0
+([ADR 0006](docs/adrs/0006-adopt-the-runtime-developed-in-kit.md)). Kit's
+architecture decisions about the runtime are linked from the specification.

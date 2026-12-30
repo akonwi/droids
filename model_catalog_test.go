@@ -2,6 +2,7 @@ package droids
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -47,6 +48,13 @@ func TestBuiltInProviderCatalogs(t *testing.T) {
 			t.Fatalf("Codex subscription model has API pricing %#v", candidate.Cost)
 		}
 	}
+	astra, ok := OpenAICodexModel("gpt-6-astra")
+	if !ok || astra.Name != "GPT-6 Astra" || astra.ContextWindow != 272_000 || astra.MaxOutputTokens != 128_000 {
+		t.Fatalf("Codex Astra model = %#v, %v", astra, ok)
+	}
+	if got, want := strings.Join(astra.ReasoningLevels, ","), "low,medium,high,xhigh,max"; got != want {
+		t.Fatalf("Codex Astra reasoning levels = %q, want %q", got, want)
+	}
 	codex[0].ReasoningLevels[0] = "mutated"
 	codexAgain, _ := OpenAICodexModel(codex[0].ID)
 	if codexAgain.ReasoningLevels[0] == "mutated" {
@@ -76,13 +84,13 @@ func TestProviderRegistersBuiltInCatalog(t *testing.T) {
 }
 
 func TestProvidersStreamUsesCanonicalProviderModel(t *testing.T) {
-	providers, err := NewProviders(OpenAICodex{AccessSource: staticCodexAccess()})
+	providers, err := NewProviders(OpenAICodex{Credentials: staticCodexCredentials()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	model, ok := providers.Model("openai-codex/gpt-5.6-sol")
+	model, ok := providers.Model("openai-codex/gpt-6-sol")
 	if !ok {
-		t.Fatal("gpt-5.6-sol missing")
+		t.Fatal("gpt-6-sol missing")
 	}
 	forged := model
 	forged.MaxOutputTokens = 1_000_000
@@ -102,25 +110,15 @@ func TestProvidersStreamUsesCanonicalProviderModel(t *testing.T) {
 	}
 }
 
-func TestOpenAICodexStaticCatalogSkipsDynamicRefresh(t *testing.T) {
-	providers, err := NewProviders(OpenAICodex{AccessSource: staticCodexAccess()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := providers.(*registry).refreshModels(context.Background(), "://invalid"); err != nil {
-		t.Fatalf("static Codex catalog attempted a dynamic refresh: %v", err)
-	}
-}
-
 func TestOpenAICodexModelsRequireNamespaceWhenAmbiguous(t *testing.T) {
-	providers, err := NewProviders(OpenAI{}, OpenAICodex{AccessSource: staticCodexAccess()})
+	providers, err := NewProviders(OpenAI{}, OpenAICodex{Credentials: staticCodexCredentials()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := providers.Model("gpt-5.4"); ok {
+	if _, ok := providers.Model("gpt-6-sol"); ok {
 		t.Fatal("ambiguous OpenAI/Codex model resolved without a namespace")
 	}
-	if model, ok := providers.Model("openai-codex/gpt-5.4"); !ok || model.API != ModelAPIOpenAICodexResponses {
+	if model, ok := providers.Model("openai-codex/gpt-6-sol"); !ok || model.API != ModelAPIOpenAICodexResponses {
 		t.Fatalf("namespaced Codex model = %#v, %v", model, ok)
 	}
 }
@@ -144,6 +142,32 @@ func TestProvidersStreamValidatesModelCapabilities(t *testing.T) {
 		if message := stream.Result(); message.StopReason != StopReasonError {
 			t.Fatalf("request %#v returned %#v", request, message)
 		}
+	}
+}
+
+func TestResolvedModelBindingAndContextWindowCopy(t *testing.T) {
+	providers, err := NewProviders(OpenAI{APIKey: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	model, err := providers.Resolve("openai/gpt-4o-mini")
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := model.boundProvider()
+	if provider == nil {
+		t.Fatal("resolved model did not retain its provider binding")
+	}
+	originalWindow := model.ContextWindow
+	overridden := model.WithContextWindow(1_000_000)
+	if model.ContextWindow != originalWindow || overridden.ContextWindow != 1_000_000 {
+		t.Fatalf("WithContextWindow mutated source: source=%d copy=%d", model.ContextWindow, overridden.ContextWindow)
+	}
+	if reset := overridden.WithContextWindow(0); reset.ContextWindow != originalWindow {
+		t.Fatalf("reset context window = %d, want %d", reset.ContextWindow, originalWindow)
+	}
+	if overridden.boundProvider() != provider {
+		t.Fatal("WithContextWindow dropped provider binding")
 	}
 }
 
@@ -189,11 +213,14 @@ func TestRefreshModelsOverlaysCompleteCatalogEntries(t *testing.T) {
 	}))
 	defer server.Close()
 
-	providers, err := NewProviders(OpenAI{ID: "gateway", BaseURL: "https://gateway.example/v1"})
+	cache := &memoryModelCatalogCache{}
+	providers, err := NewProvidersWithOptions(context.Background(), RegistryOptions{ModelCatalogCache: cache}, OpenAI{ID: "gateway", BaseURL: "https://gateway.example/v1"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	droid, err := New(Options{Providers: providers, Model: "gateway/gpt-4o-mini"})
+	droid, err := Spawn(context.Background(), "catalog-refresh", Config{
+		Store: NewMemoryStore(), Model: resolvedTestModel(providers, "gateway/gpt-4o-mini"),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,6 +252,17 @@ func TestRefreshModelsOverlaysCompleteCatalogEntries(t *testing.T) {
 	if _, ok := providers.Model("gateway/incomplete"); ok {
 		t.Fatal("incomplete dynamic model should not be registered")
 	}
+	cached, err := parseModelCatalog(cache.data)
+	if err != nil {
+		t.Fatalf("parse stored cache: %v", err)
+	}
+	if _, ok := cached["openai"].Models["gpt-new"]; !ok {
+		t.Fatal("refreshed catalog was not stored")
+	}
+	cache.storeErr = errors.New("read-only cache")
+	if err := registry.refreshModels(context.Background(), server.URL); err != nil {
+		t.Fatalf("optional cache failure blocked refresh: %v", err)
+	}
 }
 
 func TestCatalogRejectsMalformedEntries(t *testing.T) {
@@ -251,7 +289,7 @@ func TestCatalogRejectsMalformedEntries(t *testing.T) {
 			model.Modalities.Input = append([]string(nil), valid.Modalities.Input...)
 			model.Modalities.Output = append([]string(nil), valid.Modalities.Output...)
 			tt.mutate(&model)
-			if _, ok := modelFromCatalog("openai", "openai", model); ok {
+			if _, ok := modelFromCatalog(modelsDevProvider{NPM: "@ai-sdk/openai"}, "openai", "openai", model); ok {
 				t.Fatalf("accepted malformed model %#v", model)
 			}
 		})
@@ -271,6 +309,25 @@ func TestModelCatalogRejectsHTTPSDowngradeRedirect(t *testing.T) {
 	_, err := fetchModelCatalogWithClient(context.Background(), secure.URL, secure.Client())
 	if err == nil || !strings.Contains(err.Error(), "downgraded") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestRefreshModelsEmptyCatalogPreservesCache(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	cache := &memoryModelCatalogCache{data: []byte(cachedCatalogFixture)}
+	providers, err := NewProvidersWithOptions(context.Background(), RegistryOptions{ModelCatalogCache: cache}, OpenAI{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := providers.(*registry).refreshModels(context.Background(), server.URL); err != nil {
+		t.Fatal(err)
+	}
+	if string(cache.data) != cachedCatalogFixture {
+		t.Fatalf("empty catalog replaced cache: %s", cache.data)
 	}
 }
 
@@ -318,8 +375,58 @@ func TestCatalogReasoningCapabilities(t *testing.T) {
 	if !ok {
 		t.Fatal("claude-opus-4-7 missing")
 	}
-	if err := validateReasoning(effortOnly, "high"); err == nil {
-		t.Fatal("fixed-budget provider accepted effort-only catalog model")
+	if effortOnly.ReasoningMode != ReasoningModeAdaptive {
+		t.Fatalf("effort-only reasoning mode = %q", effortOnly.ReasoningMode)
+	}
+	if err := validateReasoning(effortOnly, "high"); err != nil {
+		t.Fatalf("adaptive effort reasoning rejected: %v", err)
+	}
+
+	fable, ok := AnthropicModel("claude-fable-5-1")
+	if !ok {
+		t.Fatal("claude-fable-5-1 missing")
+	}
+	if fable.ReasoningMode != ReasoningModeAdaptive || !fable.SupportsMidConversationEffort || !containsString(fable.ReasoningLevels, "medium") {
+		t.Fatalf("Fable reasoning capabilities = %#v", fable)
+	}
+
+	for _, id := range []string{"claude-opus-5", "claude-opus-5-5"} {
+		opus, ok := AnthropicModel(id)
+		if !ok {
+			t.Fatalf("%s missing", id)
+		}
+		if opus.ReasoningMode != ReasoningModeAdaptive || !opus.SupportsMidConversationEffort || !containsString(opus.ReasoningLevels, "xhigh") {
+			t.Fatalf("%s reasoning capabilities = %#v", id, opus)
+		}
+	}
+
+	// These models postdate the embedded snapshot and arrive through a
+	// refreshed models.dev catalog; these are their entries there.
+	refreshed, err := parseModelCatalog([]byte(`{"anthropic":{"npm":"@ai-sdk/anthropic","models":{
+		"claude-fable-5-2":{"id":"claude-fable-5-2","name":"Claude Fable 5.2","family":"claude-fable","attachment":true,"reasoning":true,
+			"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],
+			"tool_call":true,"temperature":false,"modalities":{"input":["text","image","pdf"],"output":["text"]},
+			"limit":{"context":1000000,"output":128000},"cost":{"input":8,"output":40,"cache_read":0.2,"cache_write":10}},
+		"claude-sonnet-5-5":{"id":"claude-sonnet-5-5","name":"Claude Sonnet 5.5","family":"claude-sonnet","attachment":true,"reasoning":true,
+			"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],
+			"tool_call":true,"temperature":false,"modalities":{"input":["text","image","pdf"],"output":["text"]},
+			"limit":{"context":1000000,"output":128000},"cost":{"input":2,"output":10,"cache_read":0.1,"cache_write":2.5}},
+		"claude-haiku-5-5":{"id":"claude-haiku-5-5","name":"Claude Haiku 5.5","family":"claude-haiku","attachment":true,"reasoning":true,
+			"reasoning_options":[{"type":"toggle"},{"type":"effort","values":["low","medium","high","xhigh","max"]}],
+			"tool_call":true,"temperature":false,"modalities":{"input":["text","image","pdf"],"output":["text"]},
+			"limit":{"context":1000000,"output":128000},"cost":{"input":0.1,"output":0.5,"cache_read":0.01,"cache_write":0.125}}
+	}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5"} {
+		model, ok := catalogModel(refreshed, "anthropic", "anthropic", id)
+		if !ok {
+			t.Fatalf("%s missing", id)
+		}
+		if model.ReasoningMode != ReasoningModeAdaptive || !model.SupportsMidConversationEffort || !containsString(model.ReasoningLevels, "xhigh") {
+			t.Fatalf("%s reasoning capabilities = %#v", id, model)
+		}
 	}
 
 	budgetTokens, ok := AnthropicModel("claude-haiku-4-5")
@@ -338,13 +445,27 @@ func TestCatalogReasoningCapabilities(t *testing.T) {
 
 func TestResolveRequestMaxTokens(t *testing.T) {
 	model := Model{ID: "m", MaxOutputTokens: 8_000}
-	got, err := resolveRequestMaxTokens(model, 0, "")
-	if err != nil || got != defaultRequestMaxTokens {
-		t.Fatalf("default = %d, %v", got, err)
-	}
-	got, err = resolveRequestMaxTokens(Model{ID: "small", MaxOutputTokens: 2_000}, 0, "")
-	if err != nil || got != 2_000 {
-		t.Fatalf("capped default = %d, %v", got, err)
+	for _, test := range []struct {
+		name  string
+		model Model
+		level string
+		want  int
+	}{
+		{"model output capability", model, "", 8_000},
+		{"large model", Model{ID: "large", ContextWindow: 1_000_000, MaxOutputTokens: 128_000}, "", 32_000},
+		{"unknown output capability", Model{ID: "unknown", ContextWindow: 1_000_000}, "", 4_096},
+		{"small context window", Model{ID: "window", ContextWindow: 128_000, MaxOutputTokens: 128_000}, "", 16_000},
+		{"tiny context window keeps former floor", Model{ID: "tiny", ContextWindow: 16_000, MaxOutputTokens: 16_000}, "", 4_096},
+		{"small output capability", Model{ID: "small", MaxOutputTokens: 2_000}, "", 2_000},
+		{"thinking budget raises default", Model{
+			ID: "budget", API: ModelAPIAnthropicMessages, Reasoning: true, ReasoningLevels: []string{"high"},
+			ContextWindow: 128_000, MaxOutputTokens: 64_000,
+		}, "high", 16_384 + 1024},
+	} {
+		got, err := resolveRequestMaxTokens(test.model, 0, test.level)
+		if err != nil || got != test.want {
+			t.Fatalf("%s: default = %d, %v; want %d", test.name, got, err, test.want)
+		}
 	}
 	if _, err := resolveRequestMaxTokens(model, 9_000, ""); err == nil {
 		t.Fatal("expected output capability validation error")

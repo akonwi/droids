@@ -1,99 +1,80 @@
 # droids
 
-A reusable Go agent library. One import gives you a multiprovider LLM
-abstraction, a bounded tool-calling loop, and a durable-persistence seam —
-composed behind a small `Droid` facade, but usable layer by layer.
+A reusable Go runtime for autonomous model agents. An application gives a
+droid a model, instructions, tools, and a Store; the droid takes it from
+there, running its own model and tool loop until the work completes, fails,
+pauses, or needs the person, and recording every step durably.
 
-Its lineage: the design distills [pi](https://github.com/earendil-works/pi)'s
+Its lineage: the first versions distilled [pi](https://github.com/earendil-works/pi)'s
 `pi-ai` (multiprovider streaming) and `pi-agent-core` (the agent loop) into
-idiomatic Go, and folds in the durability/orchestration requirements from the
-Go Agent Runtime design (durable runs, retry/resume, observability,
-cancellation). It is **not** a high-fidelity pi port: it starts with the
-OpenAI Responses provider and grows outward.
+idiomatic Go. The runtime then grew up inside [Kit](https://github.com/akonwi/kit),
+a coding agent whose daemon runs many long-lived, concurrent, restartable
+sessions, and returned here once its boundary had settled
+([ADR 0006](docs/adrs/0006-adopt-the-runtime-developed-in-kit.md)).
 
 ## Three layers, visible and independently usable
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│ Storage           durable persistence + observability seam   │  Layer 3
-│                   (Load / Append; defaults to in-memory)     │
+│ Store             durable conversation and event boundary    │
+│                   (MemoryStore, sqlitestore, or your own)    │
 ├─────────────────────────────────────────────────────────────┤
-│ Droid / loop      bounded multi-step tool loop, steering,    │  Layer 2
-│                   follow-up, abort, event stream             │
+│ Droid             autonomous model/tool loop and lifecycle:  │
+│                   admission, queue, steering, retry,         │
+│                   compaction, interactions, settlement       │
 ├─────────────────────────────────────────────────────────────┤
-│ Providers         model abstraction + multiprovider          │  Layer 1
-│                   streaming (registry over Provider configs)  │
+│ Providers         model discovery, routing, and wire         │
+│                   translation for each provider              │
 └─────────────────────────────────────────────────────────────┘
 ```
 
-The `Droid` facade composes all three, but `Providers` (Layer 1) is usable on
-its own for raw streaming, and `Storage` is a plain interface you back with
-Postgres or leave nil.
+`Providers` is usable on its own for raw streaming, and the `Store` interface
+is open to external adapters without changes to the droid state machine.
 
 ## Shape of the API
 
 ```go
-providers, _ := droids.NewProviders(
-    droids.OpenAI{APIKey: key, BaseURL: gateway}, // AI Gateway = custom BaseURL
-    // droids.Anthropic{...},                      // later
-)
+providers, _ := droids.NewProviders(droids.Anthropic{APIKey: key})
+model, _ := providers.Resolve("anthropic/claude-sonnet-4-5")
 
-d, _ := droids.New(droids.Options{
-    Providers:    providers,
-    Model:        "gpt-5.6-sol",
+store, _ := sqlitestore.Open(ctx, sqlitestore.Options{Path: "conversation.sqlite"})
+agent, _ := droids.Spawn(ctx, "conversation-42", droids.Config{
+    Store:        store, // reopening the same ID and Store restores it
+    Model:        model,
     SystemPrompt: "...",
-    Tools:        []droids.AnyTool{echoTool},
-    Storage:      pgStore,   // durable runs + resume; nil => in-memory
-    Session:      "run-42",  // rehydrates transcript on New
-    MaxSteps:     8,         // bounded loop
+    Tools:        tools,
 })
 
-// one-shot (e.g. Inbox Triage): blocks, returns the final message
-msg, err := d.Execute(ctx, "triage this email ...")
-
-// streaming (e.g. conversational agent): long-lived event channel
-d.Send(ctx, "message ...")      // starts a turn, or a follow-up if busy
-d.Steer("actually focus on X")  // inject mid-run, picked up between turns
-d.Abort()                        // interrupt the active run
-for ev := range d.Events() {
-    switch e := ev.(type) {
-    case droids.MessageDelta:       // streaming assistant output
-    case droids.ToolExecutionEnd:   // a tool finished
-    case droids.TurnEnd:            // one assistant turn + tool results
-    case droids.ErrorEvent:         // failed/aborted
-    }
-}
+execution, _ := agent.Prompt(ctx, input, droids.PromptOptions{})
+subscription, _ := agent.Subscribe(ctx, droids.SubscribeOptions{IncludeTransient: true})
+// render subscription.Events() while the droid works
+outcome, _ := execution.Wait(ctx)
 ```
 
 ## Settled design decisions
 
-- **Events are a sealed interface** (`Event` with `isEvent()`), type-switched
-  by consumers. Chosen over a tagged struct for compile-checked variants and
-  self-contained payloads.
-- **`Events()` is one long-lived channel** per droid, created lazily. If you
-  never call it, the loop still runs and still persists — live events are
-  purely for UI. `Execute` observes completion via a private result channel, so
-  one-shot callers need not drain events.
-- **Tools are generic** (`Tool[Args]`) with a typed `Execute`, erased into
-  `AnyTool` via `NewTool`. Arguments are JSON-decoded into `Args` before the
-  call, and the tool's JSON Schema is derived from `Args` by reflection (set
-  `Parameters` explicitly to override).
-- **Providers are a registry.** `NewProviders(...Provider)` composes provider
-  configs into one routing `Providers` that dispatches by the model's owning
-  provider. Model ids resolve bare, or namespaced (`"provider/model"`) to
-  disambiguate. Mirrors pi's `Models` layer.
-- **Storage is `Load` + `Append`.** The loop appends on every completed
-  message, independent of the events channel, so persistence works whether or
-  not anyone is watching. Defaults to an in-memory store; back it with Postgres
-  for durable runs.
-- **Layers stay visible.** The facade composes; it does not hide `Providers`,
-  the loop, or `Storage`.
+- **Autonomous after admission.** Once `Prompt` acknowledges input, the droid
+  owns execution to a terminal or paused state. Callers supervise and observe;
+  they do not run model cycles, tool batches, retries, or compaction.
+- **Durable before acknowledged.** Admission, tool-call dispatch, queued
+  prompts, pending questions, and settlement are committed before they are
+  reported, so a process restart recovers the conversation rather than
+  guessing at it. Interrupted work comes back as recoverable, for the
+  application to resume deliberately.
+- **Context is managed for you.** Compaction and target-model adaptation are
+  built in; applications may override only the compaction prompt and model.
+  Compaction replaces active context, never history, and a droid can search
+  and read its own history as memory.
+- **Events are observation, not control.** Snapshots and subscriptions with
+  ordered sequences let any number of clients follow a droid and catch up after
+  reconnecting. Persistence never depends on anyone listening.
+- **Tools are typed and supervised.** `Tool[Args]` derives its schema from Go
+  types; hooks enforce policy, and tools or the model can ask the person
+  durable questions.
+- **Providers translate at the edge.** Messages, content, usage, and errors are
+  provider-neutral. Each provider owns its catalog, image policy, caching, and
+  wire format.
+- **Application-neutral.** Credential persistence, transport, presentation, and
+  process supervision stay with the application, behind small interfaces.
 
-## Neutral vocabulary
-
-Messages (`UserMessage`, `AssistantMessage`, `ToolResultMessage`) and content
-blocks (`TextContent`, `ThinkingContent`, `ImageContent`, `FileContent`,
-`ToolCall`) are provider-neutral. Providers translate to/from their wire format at the edge;
-the loop and storage only ever see these types. `Providers.Stream` emits a
-`StreamEvent` protocol (start / deltas / done / error) that assembles into one
-`AssistantMessage`; the loop re-emits higher-level agent `Event`s.
+[`docs/spec.md`](docs/spec.md) specifies the API and behavior in full.

@@ -3,6 +3,7 @@
 Project documentation is organized by purpose:
 
 - [`../README.md`](../README.md) — public overview and usage
+- [`spec.md`](./spec.md) — normative API and behavioral specification
 - [`../VISION.md`](../VISION.md) — design rationale and architectural direction
 - [`../AGENTS.md`](../AGENTS.md) — operational guidance and architecture invariants
 - [`../BACKLOG.md`](../BACKLOG.md) — outstanding work

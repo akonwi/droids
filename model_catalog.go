@@ -11,7 +11,10 @@ import (
 	"strings"
 )
 
-const modelsDevCatalogURL = "https://models.dev/api.json"
+const (
+	modelsDevCatalogURL = "https://models.dev/api.json"
+	maxModelCatalogSize = 20 << 20
+)
 
 //go:generate go run ./internal/cmd/modelcatalog
 
@@ -21,7 +24,12 @@ var embeddedModelCatalog []byte
 type modelsDevCatalog map[string]modelsDevProvider
 
 type modelsDevProvider struct {
+	NPM    string                    `json:"npm"`
 	Models map[string]modelsDevModel `json:"models"`
+}
+
+type modelsDevModelProvider struct {
+	NPM string `json:"npm"`
 }
 
 type modelsDevReasoningOption struct {
@@ -31,6 +39,7 @@ type modelsDevReasoningOption struct {
 }
 
 type modelsDevModel struct {
+	Status           string                     `json:"status"`
 	ID               string                     `json:"id"`
 	Name             string                     `json:"name"`
 	Family           string                     `json:"family"`
@@ -46,7 +55,8 @@ type modelsDevModel struct {
 		Input   int `json:"input"`
 		Output  int `json:"output"`
 	} `json:"limit"`
-	Cost struct {
+	Provider *modelsDevModelProvider `json:"provider"`
+	Cost     struct {
 		Input      float64 `json:"input"`
 		Output     float64 `json:"output"`
 		CacheRead  float64 `json:"cache_read"`
@@ -57,11 +67,22 @@ type modelsDevModel struct {
 var builtinModelCatalog = mustParseModelCatalog(embeddedModelCatalog)
 
 func mustParseModelCatalog(data []byte) modelsDevCatalog {
-	var catalog modelsDevCatalog
-	if err := json.Unmarshal(data, &catalog); err != nil {
+	catalog, err := parseModelCatalog(data)
+	if err != nil {
 		panic(fmt.Sprintf("droids: parse embedded model catalog: %v", err))
 	}
 	return catalog
+}
+
+func parseModelCatalog(data []byte) (modelsDevCatalog, error) {
+	if len(data) > maxModelCatalogSize {
+		return nil, fmt.Errorf("droids: model catalog exceeds 20 MiB")
+	}
+	var catalog modelsDevCatalog
+	if err := json.Unmarshal(data, &catalog); err != nil {
+		return nil, fmt.Errorf("droids: parse model catalog: %w", err)
+	}
+	return catalog, nil
 }
 
 // OpenAIModels returns a fresh copy of the built-in OpenAI model catalog.
@@ -75,6 +96,34 @@ func OpenAIModels() []Model {
 func OpenAIModel(id string) (Model, bool) {
 	model, ok := catalogModel(builtinModelCatalog, "openai", "openai", id)
 	model.BaseURL = defaultOpenAIBaseURL
+	return model, ok
+}
+
+// OpenCodeModels returns a fresh copy of the built-in OpenCode Zen catalog.
+func OpenCodeModels() []Model {
+	models := catalogModels(builtinModelCatalog, "opencode", "opencode")
+	setModelBaseURL(models, defaultOpenCodeBaseURL)
+	return models
+}
+
+// OpenCodeModel returns one model from the built-in OpenCode Zen catalog.
+func OpenCodeModel(id string) (Model, bool) {
+	model, ok := catalogModel(builtinModelCatalog, "opencode", "opencode", id)
+	model.BaseURL = defaultOpenCodeBaseURL
+	return model, ok
+}
+
+// OpenCodeGoModels returns a fresh copy of the built-in OpenCode Go catalog.
+func OpenCodeGoModels() []Model {
+	models := catalogModels(builtinModelCatalog, "opencode-go", "opencode-go")
+	setModelBaseURL(models, defaultOpenCodeGoBaseURL)
+	return models
+}
+
+// OpenCodeGoModel returns one model from the built-in OpenCode Go catalog.
+func OpenCodeGoModel(id string) (Model, bool) {
+	model, ok := catalogModel(builtinModelCatalog, "opencode-go", "opencode-go", id)
+	model.BaseURL = defaultOpenCodeGoBaseURL
 	return model, ok
 }
 
@@ -95,6 +144,7 @@ func AnthropicModel(id string) (Model, bool) {
 func setModelBaseURL(models []Model, baseURL string) {
 	for i := range models {
 		models[i].BaseURL = baseURL
+		models[i].SupportsReasoningConfigurationUpdates = models[i].SupportsReasoningConfigurationUpdates && strings.TrimRight(baseURL, "/") == defaultOpenAIBaseURL
 	}
 }
 
@@ -107,7 +157,7 @@ func catalogModel(catalog modelsDevCatalog, catalogID, providerID, id string) (M
 	if !ok || source.ID != id {
 		return Model{}, false
 	}
-	model, ok := modelFromCatalog(catalogID, providerID, source)
+	model, ok := modelFromCatalog(provider, catalogID, providerID, source)
 	return model, ok
 }
 
@@ -121,7 +171,7 @@ func catalogModels(catalog modelsDevCatalog, catalogID, providerID string) []Mod
 		if source.ID != id {
 			continue
 		}
-		if model, ok := modelFromCatalog(catalogID, providerID, source); ok {
+		if model, ok := modelFromCatalog(provider, catalogID, providerID, source); ok {
 			models = append(models, model)
 		}
 	}
@@ -129,8 +179,15 @@ func catalogModels(catalog modelsDevCatalog, catalogID, providerID string) []Mod
 	return models
 }
 
-func modelFromCatalog(catalogID, providerID string, source modelsDevModel) (Model, bool) {
-	if source.ID == "" || !source.ToolCall || source.Limit.Context <= 0 || source.Limit.Output <= 0 {
+func catalogProviderNPM(provider modelsDevProvider, model modelsDevModel) string {
+	if model.Provider != nil && model.Provider.NPM != "" {
+		return model.Provider.NPM
+	}
+	return provider.NPM
+}
+
+func modelFromCatalog(provider modelsDevProvider, catalogID, providerID string, source modelsDevModel) (Model, bool) {
+	if source.Status == "deprecated" || source.ID == "" || !source.ToolCall || source.Limit.Context <= 0 || source.Limit.Output <= 0 {
 		return Model{}, false
 	}
 	if !containsString(source.Modalities.Input, "text") || !containsString(source.Modalities.Output, "text") {
@@ -143,6 +200,7 @@ func modelFromCatalog(catalogID, providerID string, source modelsDevModel) (Mode
 		return Model{}, false
 	}
 	api := ModelAPI("")
+	var reasoningMode ReasoningMode
 	var reasoningLevels []string
 	switch catalogID {
 	case "openai":
@@ -151,11 +209,49 @@ func modelFromCatalog(catalogID, providerID string, source modelsDevModel) (Mode
 			return Model{}, false
 		}
 		reasoningLevels = catalogEffortLevels(source.ReasoningOptions)
+	case "subq":
+		reasoningMode = ReasoningModeRequired
+		api = ModelAPIOpenAIChat
+		reasoningLevels = catalogEffortLevels(source.ReasoningOptions)
 	case "anthropic":
 		api = ModelAPIAnthropicMessages
-		reasoningLevels = catalogBudgetReasoningLevels(source.ReasoningOptions)
+		reasoningMode, reasoningLevels = catalogAnthropicReasoning(source.ReasoningOptions)
+	case "google":
+		api = ModelAPIGoogleInteractions
+		if !googleInteractionsCatalogModel(source) {
+			return Model{}, false
+		}
+		source.Reasoning, reasoningLevels = catalogGoogleReasoning(source)
+	case "opencode", "opencode-go":
+		npm := catalogProviderNPM(provider, source)
+		switch npm {
+		case "@ai-sdk/openai":
+			api = ModelAPIOpenAIResponses
+			reasoningLevels = catalogEffortLevels(source.ReasoningOptions)
+		case "@ai-sdk/anthropic":
+			api = ModelAPIAnthropicMessages
+			reasoningMode, reasoningLevels = catalogAnthropicReasoning(source.ReasoningOptions)
+		case "@ai-sdk/openai-compatible":
+			api = ModelAPIOpenAIChat
+			reasoningLevels = catalogEffortLevels(source.ReasoningOptions)
+		case "@ai-sdk/google":
+			api = ModelAPIGoogleInteractions
+			source.Reasoning, reasoningLevels = catalogGoogleReasoning(source)
+		default:
+			return Model{}, false
+		}
 	default:
 		return Model{}, false
+	}
+	// Some gateway Responses models always reason but expose no configurable
+	// effort. Treat them as fixed rather than dropping an otherwise usable model.
+	if catalogID == "opencode" && api == ModelAPIOpenAIResponses && source.Reasoning && len(reasoningLevels) == 0 {
+		source.Reasoning = false
+	}
+	temperaturePolicy := catalogTemperaturePolicy(catalogID, source.ID)
+	if api == ModelAPIGoogleInteractions {
+		// The Interactions API has no temperature; Gemini 3.6 and later ignore it.
+		temperaturePolicy = TemperatureUnsupported
 	}
 	contextWindow := source.Limit.Context
 	input := []string{"text"}
@@ -167,16 +263,20 @@ func modelFromCatalog(catalogID, providerID string, source modelsDevModel) (Mode
 		name = source.ID
 	}
 	return Model{
-		ID:              source.ID,
-		Name:            name,
-		Provider:        providerID,
-		API:             api,
-		Reasoning:       source.Reasoning,
-		ReasoningLevels: reasoningLevels,
-		Input:           input,
-		ContextWindow:   contextWindow,
-		MaxInputTokens:  source.Limit.Input,
-		MaxOutputTokens: source.Limit.Output,
+		ID:                                    source.ID,
+		Name:                                  name,
+		Provider:                              providerID,
+		API:                                   api,
+		Reasoning:                             source.Reasoning,
+		TemperaturePolicy:                     temperaturePolicy,
+		ReasoningMode:                         reasoningMode,
+		ReasoningLevels:                       reasoningLevels,
+		SupportsReasoningConfigurationUpdates: catalogID == "openai" && standardOpenAIReasoningHistoryModel(source.ID),
+		SupportsMidConversationEffort:         catalogID == "anthropic" && anthropicSupportsMidConversationEffort(source.ID),
+		Input:                                 input,
+		ContextWindow:                         contextWindow,
+		MaxInputTokens:                        source.Limit.Input,
+		MaxOutputTokens:                       source.Limit.Output,
 		Cost: Cost{
 			Input:      source.Cost.Input,
 			Output:     source.Cost.Output,
@@ -186,6 +286,18 @@ func modelFromCatalog(catalogID, providerID string, source modelsDevModel) (Mode
 	}, true
 }
 
+// models.dev does not expose Anthropic's request-compatibility flags. Keep this
+// reviewed allowlist aligned with pi-ai's anthropic provider catalog:
+// providers/data/anthropic.json -> compat.supportsMidConvoEffort.
+func anthropicSupportsMidConversationEffort(modelID string) bool {
+	switch modelID {
+	case "claude-fable-5-1", "claude-fable-5-2", "claude-haiku-5-5", "claude-opus-5", "claude-opus-5-5", "claude-sonnet-5-5":
+		return true
+	default:
+		return false
+	}
+}
+
 func openAIResponsesCatalogModel(source modelsDevModel) bool {
 	// models.dev does not currently expose an API-family field. Maintain an
 	// explicit family allowlist matching the Responses provider, plus narrow
@@ -193,13 +305,45 @@ func openAIResponsesCatalogModel(source modelsDevModel) bool {
 	allowedFamily := map[string]bool{
 		"gpt": true, "gpt-mini": true, "gpt-nano": true, "gpt-pro": true,
 		"gpt-codex": true, "gpt-codex-spark": true,
-		"gpt-sol": true, "gpt-luna": true, "gpt-terra": true,
+		"gpt-sol": true, "gpt-luna": true, "gpt-terra": true, "gpt-astra": true,
 		"o": true, "o-pro": true, "o-mini": true,
 	}
 	if !allowedFamily[source.Family] {
 		return false
 	}
 	return !strings.Contains(source.ID, "realtime") && source.ID != "gpt-5.6"
+}
+
+// googleInteractionsCatalogModel reports whether a models.dev Google model is a
+// chat model served by the Interactions API. models.dev has no API-family
+// field, so families are allowlisted; live, speech, image-generation,
+// embedding, music and Deep Research agents are excluded.
+func googleInteractionsCatalogModel(source modelsDevModel) bool {
+	switch source.Family {
+	case "gemini", "gemini-pro", "gemini-flash", "gemini-flash-lite", "gemma":
+		return true
+	default:
+		return false
+	}
+}
+
+// catalogGoogleReasoning maps a Gemini model's reasoning options onto
+// Interactions thinking levels. Effort values are thinking levels. Models that
+// report only a thinking budget accept low, medium and high. Models that only
+// toggle thinking expose no configurable reasoning.
+func catalogGoogleReasoning(source modelsDevModel) (bool, []string) {
+	if !source.Reasoning {
+		return false, nil
+	}
+	if levels := catalogEffortLevels(source.ReasoningOptions); len(levels) > 0 {
+		return true, levels
+	}
+	for _, option := range source.ReasoningOptions {
+		if option.Type == "budget_tokens" {
+			return true, []string{"low", "medium", "high"}
+		}
+	}
+	return false, nil
 }
 
 func catalogEffortLevels(options []modelsDevReasoningOption) []string {
@@ -209,12 +353,19 @@ func catalogEffortLevels(options []modelsDevReasoningOption) []string {
 			continue
 		}
 		for _, level := range option.Values {
-			if containsString([]string{"none", "minimal", "low", "medium", "high", "xhigh"}, level) && !containsString(levels, level) {
+			if containsString([]string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}, level) && !containsString(levels, level) {
 				levels = append(levels, level)
 			}
 		}
 	}
 	return levels
+}
+
+func catalogAnthropicReasoning(options []modelsDevReasoningOption) (ReasoningMode, []string) {
+	if levels := catalogEffortLevels(options); len(levels) > 0 {
+		return ReasoningModeAdaptive, levels
+	}
+	return ReasoningModeBudget, catalogBudgetReasoningLevels(options)
 }
 
 func catalogBudgetReasoningLevels(options []modelsDevReasoningOption) []string {
@@ -287,16 +438,26 @@ func fetchModelCatalogWithClient(ctx context.Context, rawURL string, baseClient 
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("droids: fetch model catalog: HTTP %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, (20<<20)+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxModelCatalogSize+1))
 	if err != nil {
 		return nil, fmt.Errorf("droids: read model catalog: %w", err)
 	}
-	if len(data) > 20<<20 {
-		return nil, fmt.Errorf("droids: model catalog exceeds 20 MiB")
+	return parseModelCatalog(data)
+}
+
+// catalogTemperaturePolicy applies reviewed public OpenAI compatibility rules.
+// Do not infer ChatGPT/Codex or gateway support from public API documentation.
+func catalogTemperaturePolicy(catalogID, modelID string) TemperaturePolicy {
+	if catalogID == "subq" {
+		return TemperatureUnsupported
 	}
-	var catalog modelsDevCatalog
-	if err := json.Unmarshal(data, &catalog); err != nil {
-		return nil, fmt.Errorf("droids: parse model catalog: %w", err)
+	if catalogID == "openai" {
+		switch modelID {
+		case "gpt-6-astra":
+			return TemperatureUnsupported
+		case "gpt-6-sol", "gpt-6-luna":
+			return TemperatureReasoningOff
+		}
 	}
-	return catalog, nil
+	return TemperatureUnrestricted
 }

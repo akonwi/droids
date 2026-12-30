@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed
+Superseded by [0006](./0006-adopt-the-runtime-developed-in-kit.md)
 
 ## Context
 

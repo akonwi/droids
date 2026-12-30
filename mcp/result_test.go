@@ -15,7 +15,7 @@ func TestConvertCallResult(t *testing.T) {
 		},
 		StructuredContent: map[string]any{"id": "abc"},
 		IsError:           true,
-	}, defaultMaxResultBytes)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,25 +25,16 @@ func TestConvertCallResult(t *testing.T) {
 	if got := result.Content[0].(droids.TextContent).Text; got != "done" {
 		t.Fatalf("text = %q", got)
 	}
-	image := result.Content[1].(droids.ImageContent)
+	image := result.Content[1].(droids.FileContent)
 	if image.URL != "data:image/png;base64,AQID" || image.MediaType != "image/png" {
 		t.Fatalf("unexpected image: %+v", image)
-	}
-}
-
-func TestConvertCallResultRejectsOversizedContent(t *testing.T) {
-	_, err := convertCallResult("data", "large", &sdkmcp.CallToolResult{
-		Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "too large"}},
-	}, 3)
-	if err == nil {
-		t.Fatal("oversized result was accepted")
 	}
 }
 
 func TestConvertCallResultFallsBackToStructuredContent(t *testing.T) {
 	result, err := convertCallResult("data", "get", &sdkmcp.CallToolResult{
 		StructuredContent: map[string]any{"ok": true},
-	}, defaultMaxResultBytes)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
