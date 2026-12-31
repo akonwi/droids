@@ -8,7 +8,7 @@ Accepted
 
 This document specifies the public Go API and behavioral contracts for droids.
 It implements the architecture established by
-[Kit ADR 0004](https://github.com/akonwi/kit/blob/main/docs/adrs/0004-droids-agent-runtime-boundary.md).
+[ADR 0007](./adrs/0007-model-a-droid-as-an-autonomous-agent-runtime.md).
 
 A droid is an autonomous agent unit. An application configures it, gives it
 instructions, supervises it, and observes it. The droid owns its conversation
@@ -200,7 +200,7 @@ The child has a fresh Store revision and outbox containing
 `conversation.created` and `conversation.forked`; source outbox events are not
 copied. Its bounded snapshot exposes the immediate source `ForkPoint`. An
 already initialized destination is detected without attaching another live
-droid. See [Kit ADR 0005](https://github.com/akonwi/kit/blob/main/docs/adrs/0005-droids-semantic-forking.md) for the complete
+droid. See [ADR 0008](./adrs/0008-fork-droid-conversations-semantically.md) for the complete
 identity, lineage, atomicity, and recovery contract.
 
 ### Configuration
@@ -936,7 +936,7 @@ No user input or completed tool call is repeated.
 Compaction is always available and is triggered automatically from measured
 context pressure or a provider-confirmed overflow. Automatic compaction,
 overflow recovery, explicit settled-context compaction, and target-model
-adaptation use one compactor. See [Kit ADR 0024](https://github.com/akonwi/kit/blob/main/docs/adrs/0024-unify-context-compaction.md)
+adaptation use one compactor. See [ADR 0010](./adrs/0010-unify-active-context-compaction.md)
 for the complete contract.
 
 ```go
@@ -1387,7 +1387,7 @@ func ReadMemoryTool(name string) AnyTool
 
 Memory is a droid's bounded, read-only recall of its own conversation,
 including what compaction removed from active context
-([Kit ADR 0090](https://github.com/akonwi/kit/blob/main/docs/adrs/0090-let-each-droid-recall-its-own-memory.md)). It reads
+([ADR 0015](./adrs/0015-let-each-droid-recall-its-own-memory.md)). It reads
 the droid's Store without taking its mutation lock and changes no history.
 
 `SearchMemory` returns messages containing every query term, ignoring case,
@@ -1504,7 +1504,7 @@ models in place and goes to `RegistryOptions.ModelListingFailure`; it never
 fails `RefreshModels`. A listing is only applied for the account it was
 fetched for, and `ResetProviderModels` returns a provider to its listing
 without an account when its credentials change. See
-[Kit ADR 0082](https://github.com/akonwi/kit/blob/main/docs/adrs/0082-list-each-codex-accounts-own-models.md).
+[ADR 0014](./adrs/0014-list-each-codex-accounts-own-models.md).
 
 `ContextWindow` and any provider-specific input/output limits are required for
 a model that participates in automatic compaction. Providers may additionally
@@ -1589,7 +1589,7 @@ response and credential scopes.
 
 `ImagePolicy` declares, for every model, where images may appear and which
 formats, sources, sizes, and limits the provider accepts, as defined by
-[Kit ADR 0037](https://github.com/akonwi/kit/blob/main/docs/adrs/0037-prepare-model-images-through-provider-image-policies.md).
+[ADR 0011](./adrs/0011-prepare-model-images-through-provider-image-policies.md).
 Text-only models return the zero policy. A policy that accepts images accepts
 them in user messages. Registration and model binding fail when a policy
 disagrees with the model's advertised image input. Droids prepares
@@ -2243,7 +2243,7 @@ and subscriber buffers are finite.
 The architecture and behavior in this specification are normative. Exact Go
 names may be refined during implementation where normal Go conventions suggest
 a clearer API, provided the following do not change without updating this
-specification and Kit ADR 0004:
+specification and ADR 0007:
 
 - droid ownership of the complete state machine;
 - explicit prompt priority and lifecycle intent;

@@ -368,5 +368,5 @@ Set `DROIDS_MODEL` to choose a model, such as `openai/gpt-4.1-mini`.
 Releases before v0.5.0 had an earlier, smaller API. The runtime described here
 was developed inside [Kit](https://github.com/akonwi/kit), its first consumer,
 and moved back to this repository for v0.5.0
-([ADR 0006](docs/adrs/0006-adopt-the-runtime-developed-in-kit.md)). Kit's
-architecture decisions about the runtime are linked from the specification.
+([ADR 0006](docs/adrs/0006-adopt-the-runtime-developed-in-kit.md)), along
+with the architecture decisions Kit recorded about it.

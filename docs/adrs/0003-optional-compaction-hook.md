@@ -237,6 +237,6 @@ Tradeoffs:
 - [`../../model.go`](../../model.go)
 - [`../../droid.go`](../../droid.go)
 - [`../../loop.go`](../../loop.go)
-- [`../../storage.go`](../../storage.go)
+- [`storage.go` at v0.4.0](https://github.com/akonwi/droids/blob/v0.4.0/storage.go)
 - [OpenAI compaction](https://developers.openai.com/api/docs/guides/compaction)
 - [Anthropic compaction](https://platform.claude.com/docs/en/build-with-claude/compaction)

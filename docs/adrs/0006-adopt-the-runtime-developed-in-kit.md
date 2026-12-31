@@ -35,9 +35,9 @@ and specification move here unchanged in behavior, under the module path
 - `droids/anthropicoauth` and `droids/openaicodex` for OAuth protocol helpers.
 
 [`docs/spec.md`](../spec.md) is the normative specification. The architecture
-decisions Kit recorded while developing the runtime remain in Kit's repository
-and are linked from the specification; new decisions about the runtime are
-recorded here.
+decisions Kit recorded about the runtime move here as ADRs 0007 through 0016;
+Kit keeps the parts of them that concern Kit as a host. New decisions about
+the runtime are recorded here.
 
 No package in this module imports Kit. Kit depends on tagged versions of this
 module, and changes it needs are made and released here first.
@@ -62,5 +62,5 @@ the specification describes.
 
 - [0001: Record architecture decisions](./0001-record-architecture-decisions.md)
 - [`../spec.md`](../spec.md)
-- [Kit ADR 0004: Model a droid as an autonomous agent runtime](https://github.com/akonwi/kit/blob/main/docs/adrs/0004-droids-agent-runtime-boundary.md)
+- [0007: Model a droid as an autonomous agent runtime](./0007-model-a-droid-as-an-autonomous-agent-runtime.md)
 - [Kit ADR 0104: Consume droids as an external module](https://github.com/akonwi/kit/blob/main/docs/adrs/0104-consume-droids-as-an-external-module.md)
