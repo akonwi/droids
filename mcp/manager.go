@@ -38,13 +38,14 @@ type Server struct {
 	// Description tells the model when this namespace is useful. It should be
 	// application-authored rather than copied from an untrusted remote server.
 	Description string
-	// OAuthSaved reports whether Kit currently has managed credentials. It must
+	// OAuthSaved reports whether the application currently has managed
+	// credentials. It must
 	// never return credential contents.
 	OAuthSaved func(context.Context) (bool, error)
 	// Transport creates a fresh transport when the namespace is first used.
 	// Configure HTTP authentication, including an OAuthHandler, here.
 	Transport TransportFactory
-	// Logout clears Kit-owned credentials for this namespace. It is nil when
+	// Logout clears application-owned credentials for this namespace. It is nil when
 	// authentication is unmanaged or logout is unsupported.
 	Logout func(context.Context) error
 	// Filter optionally limits the remote tools visible and callable through

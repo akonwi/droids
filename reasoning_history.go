@@ -193,7 +193,7 @@ func projectReasoningHistory(history *durableReasoningHistory, messages []wireMe
 // reasoningHistoryForContext projects the dispatched configuration updates of a
 // durable epoch onto one candidate context for the model that would replay it.
 // Pending, undispatched selections are excluded because assessment must describe
-// the request Kit would send now. It returns nil when the model does not own the
+// the request droids would send now. It returns nil when the model does not own the
 // epoch or the candidate context no longer carries the dispatched anchors, which
 // is the fresh baseline a compacted or replaced context receives.
 func reasoningHistoryForContext(history *durableReasoningHistory, model Model, messages []wireMessageEnvelope) *ReasoningHistory {

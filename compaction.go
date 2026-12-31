@@ -76,8 +76,8 @@ func estimateRequestTokens(req Request) int {
 	return (bytes + 1) / 2
 }
 
-// estimateReasoningHistoryBytes accounts for the configuration update items Kit
-// inserts into the provider input array. They are separate input items, not
+// estimateReasoningHistoryBytes accounts for the configuration update items
+// droids inserts into the provider input array. They are separate input items, not
 // canonical messages, so message estimates alone understate a replayed request.
 func estimateReasoningHistoryBytes(history *ReasoningHistory) int {
 	if history == nil {

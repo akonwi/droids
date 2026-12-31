@@ -796,7 +796,7 @@ const (
 	openAIMaxRequestImageBytes = 480_000_000
 )
 
-// openAIImagePolicy declares the Responses API image contract. Kit sends
+// openAIImagePolicy declares the Responses API image contract. Droids sends
 // "detail": "high" on every image, and Fit reproduces that detail level's
 // resize for the model family.
 func openAIImagePolicy(model Model) ImagePolicy {

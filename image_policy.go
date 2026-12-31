@@ -31,7 +31,7 @@ const (
 	ImageSourceHTTPS ImageSourceKind = "https"
 )
 
-// Image media types an ImagePolicy may accept. Kit produces only these.
+// Image media types an ImagePolicy may accept. Droids produces only these.
 const (
 	ImageJPEG = "image/jpeg"
 	ImagePNG  = "image/png"
@@ -58,7 +58,7 @@ type ImagePolicy struct {
 	// Formats lists media types the provider accepts as sent. It must include
 	// JPEG or PNG so non-conforming images can be prepared.
 	Formats []string
-	// Sources lists accepted source kinds. Kit produces inline images, so a
+	// Sources lists accepted source kinds. Droids produces inline images, so a
 	// policy that accepts images must accept ImageSourceData.
 	Sources []ImageSourceKind
 

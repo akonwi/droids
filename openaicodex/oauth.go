@@ -136,7 +136,7 @@ type Client struct {
 }
 
 // NewClient constructs an OAuth protocol client. The originator should
-// truthfully identify the embedding application, such as "kit". Redirects are
+// truthfully identify the embedding application, such as "droids-chat". Redirects are
 // disabled even when a custom HTTP client is supplied.
 func NewClient(httpClient *http.Client, originator string) (*Client, error) {
 	if originator == "" {

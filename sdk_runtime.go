@@ -1195,7 +1195,7 @@ func (d *Droid) Resume(ctx context.Context) (returnErr error) {
 	rt.resumeFlight = flight
 	rt.mu.Unlock()
 
-	// Resume assesses the request Kit would replay now, including dispatched
+	// Resume assesses the request droids would replay now, including dispatched
 	// configuration updates and excluding any pending, undispatched selection.
 	validationErr := validateRequestReplay(validationCtx, provider, model,
 		replayRequest(string(rt.conversation), model, configuration, plain, resumeReasoning, configuration.maxTokens, resumeHistory))

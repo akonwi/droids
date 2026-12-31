@@ -159,7 +159,7 @@ func (rt *sdkRuntime) measureContextWithConfiguration(
 	}
 	messages = modelMessages(messages)
 	tools := append([]ToolSchema(nil), configuration.toolSchemas...)
-	// Measure the request Kit would send: a projected epoch carries its
+	// Measure the request droids would send: a projected epoch carries its
 	// dispatched effective effort, not a pending or configured selection.
 	reasoning = effectiveRequestReasoning(history, reasoning)
 	request := Request{

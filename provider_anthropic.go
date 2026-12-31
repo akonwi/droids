@@ -565,9 +565,10 @@ func applyAnthropicPromptCaching(params *anthropic.MessageNewParams, retention P
 
 // anthropicOutdatedClientDetail replaces Anthropic's explanation when it
 // rejects the Claude Code version subscription requests identify as. That
-// explanation tells the user to update Claude Code, which does not apply to
-// Kit; the version Kit sends changes only with a Kit release.
-const anthropicOutdatedClientDetail = "This model requires a newer version of Kit. Update Kit, then try again."
+// explanation tells the user to update Claude Code, which does not apply: the
+// version droids sends changes only with a droids release, which reaches the
+// user in an update of the application embedding it.
+const anthropicOutdatedClientDetail = "This model requires a newer version of this app. Update the app, then try again."
 
 // anthropicRejectedClaudeCodeVersion reports Anthropic's rejection of a model
 // for the Claude Code version a request identified as, such as "Claude Code

@@ -20,8 +20,8 @@ import (
 
 // ReservedToolName reports whether name begins with a prefix the Anthropic API
 // reserves for its own MCP tooling. A request that defines such a tool is
-// refused as requiring extra usage, whatever the tool's content, so Kit's own
-// tools never use these prefixes. Observed against the API: names beginning
+// refused as requiring extra usage, whatever the tool's content, so
+// applications should keep their own tools' names clear of these prefixes. Observed against the API: names beginning
 // "mcp_" or "mcp." are refused, while "mcp", "mcp__…", "run_mcp" and the
 // uppercase "MCP_…" are accepted, so matching is case-sensitive. The mcp__
 // form names MCP-provided tools.

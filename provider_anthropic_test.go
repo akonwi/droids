@@ -106,7 +106,7 @@ func TestAnthropicRejectedClaudeCodeVersion(t *testing.T) {
 		}
 	}
 	explanation := ProviderError{Message: safeProviderMessage(ProviderInvalidRequest, ""), Detail: anthropicOutdatedClientDetail, Status: http.StatusBadRequest}.Explanation()
-	if want := "Provider rejected the request: This model requires a newer version of Kit. Update Kit, then try again. (HTTP 400)"; explanation != want {
+	if want := "Provider rejected the request: This model requires a newer version of this app. Update the app, then try again. (HTTP 400)"; explanation != want {
 		t.Fatalf("explanation = %q, want %q", explanation, want)
 	}
 }

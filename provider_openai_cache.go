@@ -47,7 +47,7 @@ func openAIExtendedRetentionModel(id string) (inMemory bool, ok bool) {
 // applyOpenAIPromptCache sets public Responses cache controls. Codex, custom
 // base URLs, and models outside the reviewed lists are left unchanged so a
 // gateway is not sent fields it may reject. Prompt-cache keys, prewarm, and
-// comparison IDs are omitted: Kit has no per-customer cache split, and a
+// comparison IDs are omitted: droids has no per-customer cache split, and a
 // per-request key would hurt routing on earlier models.
 //
 // GPT-5.6 and later keep implicit mode, which breakpoints the latest eligible
@@ -98,7 +98,7 @@ func openAIDeveloperCacheBoundary(text string) responses.ResponseInputItemUnionP
 	)
 }
 
-// openAIUsage projects Responses usage into Kit's categories. cached_tokens
+// openAIUsage projects Responses usage into droids' Usage categories. cached_tokens
 // and cache_write_tokens are a breakdown of input_tokens, not additional
 // tokens. Input is the uncached remainder so calculateCost prices each
 // category once. CacheWrite1h stays zero: OpenAI does not use Anthropic's
