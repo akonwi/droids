@@ -10,11 +10,14 @@ type OpenCode struct {
 	APIKeySource APIKeySource
 	BaseURL      string
 	HTTPClient   *http.Client
+	// UserAgent identifies the application in the User-Agent header. It
+	// defaults to "droids/1.0".
+	UserAgent string
 	// ErrorReporter receives raw provider transport and stream failures.
 	ErrorReporter ProviderErrorReporter
 }
 
 func (c OpenCode) build() (providerEntry, error) {
 	return buildOpenCodeProvider("opencode", "opencode", "OpenCode Zen", defaultOpenCodeBaseURL, defaultOpenCodeGoogleBaseURL,
-		c.APIKey, c.APIKeySource, c.BaseURL, c.HTTPClient, c.ErrorReporter, openCodeGoImagePolicy)
+		c.APIKey, c.APIKeySource, c.BaseURL, c.HTTPClient, c.UserAgent, c.ErrorReporter, openCodeGoImagePolicy)
 }

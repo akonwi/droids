@@ -124,7 +124,7 @@ func TestOpenCodeRoutesProtocolEndpoints(t *testing.T) {
 	t.Parallel()
 	paths := make(chan string, 3)
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.Header.Get("x-opencode-session") != "route-session" || request.Header.Get("User-Agent") != "kit/1.0" {
+		if request.Header.Get("x-opencode-session") != "route-session" || request.Header.Get("User-Agent") != "droids/1.0" {
 			t.Errorf("headers = %#v", request.Header)
 		}
 		paths <- request.URL.Path

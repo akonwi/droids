@@ -31,7 +31,7 @@ func TestOpenCodeGoRoutesProtocolEndpoints(t *testing.T) {
 	t.Parallel()
 	paths := make(chan string, 3)
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.Header.Get("x-opencode-session") != "route-session" || request.Header.Get("User-Agent") != "kit/1.0" {
+		if request.Header.Get("x-opencode-session") != "route-session" || request.Header.Get("User-Agent") != "example-app/2.0" {
 			t.Errorf("headers = %#v", request.Header)
 		}
 		paths <- request.URL.Path
@@ -39,7 +39,7 @@ func TestOpenCodeGoRoutesProtocolEndpoints(t *testing.T) {
 	}))
 	defer server.Close()
 
-	providers, err := NewProviders(OpenCodeGo{APIKey: "test-key", BaseURL: server.URL})
+	providers, err := NewProviders(OpenCodeGo{APIKey: "test-key", BaseURL: server.URL, UserAgent: "example-app/2.0"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestOpenCodeGoStreamsChatCompletionsWithSessionHeaders(t *testing.T) {
 		if got := request.Header.Get("x-opencode-session"); got != "session-123" {
 			t.Errorf("x-opencode-session = %q", got)
 		}
-		if got := request.Header.Get("User-Agent"); got != "kit/1.0" {
+		if got := request.Header.Get("User-Agent"); got != "droids/1.0" {
 			t.Errorf("User-Agent = %q", got)
 		}
 		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {

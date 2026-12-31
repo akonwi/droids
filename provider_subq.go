@@ -16,10 +16,13 @@ const defaultSubQBaseURL = "https://api.subq.ai/v1"
 // SubQ configures SubQ Savant through its OpenAI-compatible Chat Completions API.
 // Snap uses the separate Decisions API and is not an agent model.
 type SubQ struct {
-	APIKey        string
-	APIKeySource  APIKeySource
-	BaseURL       string
-	HTTPClient    *http.Client
+	APIKey       string
+	APIKeySource APIKeySource
+	BaseURL      string
+	HTTPClient   *http.Client
+	// UserAgent identifies the application in the User-Agent header. It
+	// defaults to "droids/1.0".
+	UserAgent     string
 	ErrorReporter ProviderErrorReporter
 }
 
@@ -67,11 +70,15 @@ func (c SubQ) build() (providerEntry, error) {
 	if baseURL == "" {
 		baseURL = defaultSubQBaseURL
 	}
+	userAgent, err := resolveUserAgent("SubQ", c.UserAgent)
+	if err != nil {
+		return providerEntry{}, err
+	}
 	client := c.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Minute}
 	}
-	impl := &openAIChatProvider{name: "SubQ", id: "subq", keySource: source, baseURL: baseURL, client: client,
+	impl := &openAIChatProvider{name: "SubQ", id: "subq", keySource: source, baseURL: baseURL, client: client, userAgent: userAgent,
 		errorReporter: c.ErrorReporter, encryptedReasoning: true, sessionHeader: "x-session-id"}
 	entry := providerEntry{id: "subq", baseURL: baseURL, models: map[string]Model{}, stream: impl.stream, imagePolicy: subQImagePolicy,
 		allowEmptyListing: true,

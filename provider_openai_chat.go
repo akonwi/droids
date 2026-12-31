@@ -21,6 +21,7 @@ type openAIChatProvider struct {
 	client             *http.Client
 	errorReporter      ProviderErrorReporter
 	sessionHeader      string
+	userAgent          string
 	encryptedReasoning bool
 	id                 string
 }
@@ -93,7 +94,7 @@ func (p *openAIChatProvider) runChat(ctx context.Context, model Model, request R
 	httpRequest.Header.Set("Authorization", "Bearer "+key)
 	httpRequest.Header.Set("Content-Type", "application/json")
 	httpRequest.Header.Set("Accept", "text/event-stream")
-	httpRequest.Header.Set("User-Agent", "kit/1.0")
+	httpRequest.Header.Set("User-Agent", p.userAgent)
 	if request.SessionID != "" && p.sessionHeader != "" {
 		httpRequest.Header.Set(p.sessionHeader, request.SessionID)
 	}

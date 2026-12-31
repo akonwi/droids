@@ -292,6 +292,22 @@ type registry struct {
 	ambiguous map[string]bool
 }
 
+// defaultUserAgent identifies droids to providers whose configuration lets the
+// application name itself instead.
+const defaultUserAgent = "droids/1.0"
+
+// resolveUserAgent returns a provider's configured User-Agent, or the default
+// when none is configured.
+func resolveUserAgent(provider, configured string) (string, error) {
+	if configured == "" {
+		return defaultUserAgent, nil
+	}
+	if !validCodexHeaderValue(configured) {
+		return "", fmt.Errorf("droids: %s.UserAgent is not a valid header value", provider)
+	}
+	return configured, nil
+}
+
 // NewProviders composes provider configs into a single routing Providers registry.
 func NewProviders(configs ...ProviderConfig) (Providers, error) {
 	return NewProvidersWithOptions(context.Background(), RegistryOptions{}, configs...)

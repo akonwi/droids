@@ -337,6 +337,10 @@ Google Gemini (the Interactions API), Cloudflare AI Gateway, OpenCode Zen,
 OpenCode Go, and SubQ Savant (stateless Chat Completions). Custom providers can implement
 `Provider` directly or use `AdaptProvider`.
 
+Where a provider sends an identifying header, the application can name
+itself: `OpenAICodex.Originator`, and `UserAgent` on `OpenCode`, `OpenCodeGo`,
+and `SubQ`, which otherwise send `droids/1.0`.
+
 The module is pre-1.0. Consumers should pin a version when depending on its
 public API.
 

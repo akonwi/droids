@@ -56,6 +56,9 @@ func TestSubQStreamsAndReplaysEncryptedReasoningAndTools(t *testing.T) {
 		if r.Method != "POST" || r.URL.Path != "/v1/chat/completions" {
 			t.Errorf("route = %s %s", r.Method, r.URL.Path)
 		}
+		if got := r.Header.Get("User-Agent"); got != "example-app/2.0" {
+			t.Errorf("User-Agent = %q", got)
+		}
 		if r.Header.Get("x-session-id") != "synthetic-session" {
 			t.Errorf("cache-affinity header = %q", r.Header.Get("x-session-id"))
 		}
@@ -72,7 +75,7 @@ func TestSubQStreamsAndReplaysEncryptedReasoningAndTools(t *testing.T) {
 	}))
 	defer server.Close()
 	key := "synthetic-first"
-	providers, err := NewProviders(SubQ{APIKeySource: func(context.Context) (string, error) { return key, nil }, BaseURL: server.URL + "/v1/"})
+	providers, err := NewProviders(SubQ{APIKeySource: func(context.Context) (string, error) { return key, nil }, BaseURL: server.URL + "/v1/", UserAgent: "example-app/2.0"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,6 +141,13 @@ func TestSubQRejectsUnsupportedReasoningAndMissingCredentials(t *testing.T) {
 	defer server.Close()
 	if _, err := NewProviders(SubQ{APIKey: "static", APIKeySource: func(context.Context) (string, error) { return "dynamic", nil }}); err == nil {
 		t.Fatal("both key sources accepted")
+	}
+	for _, config := range []ProviderConfig{
+		SubQ{UserAgent: " padded"}, OpenCode{UserAgent: "line\nbreak"}, OpenCodeGo{UserAgent: "tab\tseparated"},
+	} {
+		if _, err := NewProviders(config); err == nil {
+			t.Fatalf("invalid User-Agent accepted: %#v", config)
+		}
 	}
 	for _, level := range []string{"none", "off", "medium", ""} {
 		providers, err := NewProviders(SubQ{BaseURL: server.URL})

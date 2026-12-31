@@ -25,16 +25,19 @@ type OpenCodeGo struct {
 	APIKeySource APIKeySource
 	BaseURL      string
 	HTTPClient   *http.Client
+	// UserAgent identifies the application in the User-Agent header. It
+	// defaults to "droids/1.0".
+	UserAgent string
 	// ErrorReporter receives raw provider transport and stream failures.
 	ErrorReporter ProviderErrorReporter
 }
 
 func (c OpenCodeGo) build() (providerEntry, error) {
 	return buildOpenCodeProvider("opencode-go", "opencode-go", "OpenCode Go", defaultOpenCodeGoBaseURL, defaultOpenCodeGoGoogleBaseURL,
-		c.APIKey, c.APIKeySource, c.BaseURL, c.HTTPClient, c.ErrorReporter, openCodeGoImagePolicy)
+		c.APIKey, c.APIKeySource, c.BaseURL, c.HTTPClient, c.UserAgent, c.ErrorReporter, openCodeGoImagePolicy)
 }
 
-func buildOpenCodeProvider(id, catalogID, name, defaultBaseURL, defaultGoogleBaseURL, apiKey string, apiKeySource APIKeySource, configuredBaseURL string, httpClient *http.Client, errorReporter ProviderErrorReporter, imagePolicy func(Model) ImagePolicy) (providerEntry, error) {
+func buildOpenCodeProvider(id, catalogID, name, defaultBaseURL, defaultGoogleBaseURL, apiKey string, apiKeySource APIKeySource, configuredBaseURL string, httpClient *http.Client, configuredUserAgent string, errorReporter ProviderErrorReporter, imagePolicy func(Model) ImagePolicy) (providerEntry, error) {
 	if apiKey != "" && apiKeySource != nil {
 		return providerEntry{}, fmt.Errorf("droids: %s requires at most one API key source", name)
 	}
@@ -46,7 +49,11 @@ func buildOpenCodeProvider(id, catalogID, name, defaultBaseURL, defaultGoogleBas
 	if apiKey != "" {
 		source = func(context.Context) (string, error) { return apiKey, nil }
 	}
-	headers := map[string]string{"User-Agent": "kit/1.0"}
+	userAgent, err := resolveUserAgent(name, configuredUserAgent)
+	if err != nil {
+		return providerEntry{}, err
+	}
+	headers := map[string]string{"User-Agent": userAgent}
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
@@ -84,7 +91,7 @@ func buildOpenCodeProvider(id, catalogID, name, defaultBaseURL, defaultGoogleBas
 	}
 	interactions := &googleInteractions{name: name, keySource: source, client: &wrappedClient, baseURL: googleBaseURL,
 		bearer: true, errorReporter: errorReporter}
-	impl := &openCodeGoProvider{openAIChatProvider: &openAIChatProvider{name: name, baseURL: baseURL, keySource: source, client: &wrappedClient, errorReporter: errorReporter, sessionHeader: "x-opencode-session"},
+	impl := &openCodeGoProvider{openAIChatProvider: &openAIChatProvider{name: name, baseURL: baseURL, keySource: source, client: &wrappedClient, userAgent: userAgent, errorReporter: errorReporter, sessionHeader: "x-opencode-session"},
 		responses: openAIEntry.stream, messages: anthropicEntry.stream, interactions: interactions}
 	if impl.client == nil {
 		impl.client = http.DefaultClient
