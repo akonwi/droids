@@ -1,6 +1,7 @@
 package droids_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -938,4 +939,83 @@ func TestStartingAMessageDeclinesOnlyItsStandaloneRequest(t *testing.T) {
 		t.Fatal("explicit answer did not settle")
 	}
 	settle(t, handle)
+}
+
+// commitRecorder keeps everything a droid commits, as a durable store would.
+type commitRecorder struct {
+	droids.Store
+	mu      sync.Mutex
+	commits bytes.Buffer
+}
+
+func (s *commitRecorder) Commit(ctx context.Context, request droids.CommitRequest) (droids.CommitResult, error) {
+	s.mu.Lock()
+	for _, mutation := range request.Mutations {
+		s.commits.Write(mutation.Payload)
+	}
+	for _, event := range request.Events {
+		s.commits.Write(event.Payload)
+	}
+	s.mu.Unlock()
+	return s.Store.Commit(ctx, request)
+}
+
+func (s *commitRecorder) committed(text string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return bytes.Contains(s.commits.Bytes(), []byte(text))
+}
+
+func TestAnAuthorizationsAnswerReachesOnlyTheCodeThatAsked(t *testing.T) {
+	const callback = "http://127.0.0.1:53173/mcp/callback?code=one-time-code&state=s"
+	providers := newInteractionProviders(callTools(toolCall("call_1", "login", `{}`)))
+	received := make(chan string, 1)
+	login := droids.MustTool(droids.Tool[struct{}]{Name: "login", Execute: func(ctx context.Context, _ droids.ToolContext, _ struct{}, _ droids.ToolUpdate) (droids.ToolResult, error) {
+		settlement, err := droids.Ask(ctx, droids.Question{
+			Kind: droids.QuestionAuthorize, Title: "Authorize the docs server",
+			URL: "https://auth.example.com/authorize?state=s", RedirectURI: "http://127.0.0.1:53173/mcp/callback",
+		}, nil)
+		if err != nil {
+			return droids.ToolResult{}, err
+		}
+		received <- *settlement.Answer.Value
+		return droids.ToolText("signed in"), nil
+	}})
+	store := &commitRecorder{Store: droids.NewMemoryStore()}
+	droid := spawnInteractionDroid(t, "authorize_answer", store, providers, login)
+	subscription, err := droid.Subscribe(t.Context(), droids.SubscribeOptions{Buffer: 256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer subscription.Close()
+	handle, err := droid.Prompt(t.Context(), textInput("go"), droids.PromptOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := waitPending(t, droid, 1)
+	answer := callback
+	if err := droid.Respond(t.Context(), pending[0].ID, droids.Answer{Value: &answer}); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, handle)
+	if got := <-received; got != callback {
+		t.Fatalf("the tool received %q", got)
+	}
+	timeout := time.After(5 * time.Second)
+	for settled := false; !settled; {
+		select {
+		case envelope := <-subscription.Events():
+			if event, ok := envelope.Event.(droids.InteractionSettled); ok {
+				settled = true
+				if event.Settlement.Status != droids.InteractionAnswered || event.Settlement.Answer.Value != nil {
+					t.Fatalf("settled = %+v", event.Settlement)
+				}
+			}
+		case <-timeout:
+			t.Fatal("the settlement was not announced")
+		}
+	}
+	if !store.committed("auth.example.com") || store.committed("one-time-code") {
+		t.Fatal("the store must keep the question but not its answer")
+	}
 }

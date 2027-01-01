@@ -1338,7 +1338,9 @@ An interaction asks the person a `Question`: confirm, input, select, guided
 questions, or authorize. Droids records each one, lists the pending ones,
 oldest first, in `Interactions` and `Snapshot.Pending.Interactions`, announces
 `interaction.requested` and `interaction.settled`, and settles each once. At
-most 8 are pending.
+most 8 are pending. An authorization's answer holds a one-time code, so only
+the code that asked receives it: history and `interaction.settled` record that
+it was answered, without the answer.
 
 - A **declared** interaction is raised by droids before a tool runs: a tool
   confirmation or a standard question tool. It belongs to its turn and survives
