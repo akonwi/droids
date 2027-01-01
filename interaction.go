@@ -62,7 +62,8 @@ const (
 	QuestionGuided QuestionKind = "guided"
 	// QuestionAuthorize asks the person to open URL, approve access, and
 	// answer with the URL the browser was redirected to, or the code the page
-	// showed.
+	// showed. History and events record that it was answered, without the
+	// answer.
 	QuestionAuthorize QuestionKind = "authorize"
 )
 
@@ -436,8 +437,10 @@ func (rt *sdkRuntime) settleInteractionsLocked(ctx context.Context, settlements 
 
 // settleInteractionMutationsLocked moves settled interactions out of pending
 // state and returns the records and events that persist it. A declared
-// interaction's settlement is recorded on its tool call. The caller commits
-// them and then calls finishSettlingLocked.
+// interaction's settlement is recorded on its tool call. History and events
+// leave out an authorization's answer, which holds a one-time code that only
+// the code that asked needs. The caller commits them and then calls
+// finishSettlingLocked.
 func (rt *sdkRuntime) settleInteractionMutationsLocked(settlements map[InteractionID]Settlement) ([]EncodedMutation, []EncodedDurableEvent, error) {
 	var mutations []EncodedMutation
 	var events []EncodedDurableEvent
@@ -453,7 +456,11 @@ func (rt *sdkRuntime) settleInteractionMutationsLocked(settlements map[Interacti
 			return nil, nil, fmt.Errorf("droids: pending interaction %q has no record", id)
 		}
 		rt.state.Interactions = slices.DeleteFunc(rt.state.Interactions, func(pending InteractionID) bool { return pending == id })
-		payload, err := json.Marshal(durableSettledInteraction{durableInteraction: interaction, Settlement: settlement, SettledAt: now})
+		recorded := settlement
+		if interaction.Question.Kind == QuestionAuthorize {
+			recorded.Answer = Answer{}
+		}
+		payload, err := json.Marshal(durableSettledInteraction{durableInteraction: interaction, Settlement: recorded, SettledAt: now})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -464,8 +471,9 @@ func (rt *sdkRuntime) settleInteractionMutationsLocked(settlements map[Interacti
 		if !interaction.Live {
 			tool, admitted := rt.state.Tools[interaction.ToolCallID]
 			if admitted && tool.Phase == toolPhaseAwaiting && tool.Interaction == id {
-				recorded := settlement
-				tool.Settlement = &recorded
+				// The call reads its answer from here when it runs, which
+				// may be after a restart.
+				tool.Settlement = new(settlement)
 				rt.state.Tools[tool.ID] = tool
 				toolPayload, err := json.Marshal(tool)
 				if err != nil {
@@ -479,7 +487,7 @@ func (rt *sdkRuntime) settleInteractionMutationsLocked(settlements map[Interacti
 		}
 		event, _ := lifecycleEvent("interaction.settled", interaction.TurnID, rt.state.AttemptID, map[string]any{
 			"interaction_id": id, "tool_call_id": interaction.ToolCallID, "status": settlement.Status,
-			"settlement": settlement,
+			"settlement": recorded,
 		})
 		events = append(events, event)
 	}

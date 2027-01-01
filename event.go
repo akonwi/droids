@@ -38,7 +38,9 @@ type InteractionRequested struct{ Interaction Interaction }
 func (InteractionRequested) isEvent() {}
 
 // InteractionSettled announces how a pending interaction was settled.
-// TurnID and ToolCallID are empty for one asked outside any turn.
+// TurnID and ToolCallID are empty for one asked outside any turn. An answered
+// authorization has no Answer, since events are kept and its answer is a
+// credential.
 type InteractionSettled struct {
 	ID         InteractionID
 	TurnID     TurnID
